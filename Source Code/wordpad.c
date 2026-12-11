@@ -6267,10 +6267,23 @@ static void rwp_link_dialog_switch_mode(HWND hwnd, int mode)
     SendDlgItemMessageW(hwnd, IDC_LINK_URL, EM_LIMITTEXT,
         file || GetWindowLongPtrW(hwnd, DWLP_USER) ? RWP_LINK_MAX_URL - 1 : RWP_LINK_MAX_URL - 12, 0);
     {
-        RECT bounds = {10, 105, file ? 267 : 338, 122};
-        MapDialogRect(hwnd, &bounds);
-        SetWindowPos(GetDlgItem(hwnd, IDC_LINK_URL), NULL, bounds.left, bounds.top,
-            bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        HWND address = GetDlgItem(hwnd, IDC_LINK_URL);
+        RECT bounds, display, browse;
+        /* Use the actual, already-scaled control geometry. MapDialogRect
+         * retains the resource's original DPI base units, which can move
+         * this field outside the fixed-96-DPI dialog. Preserve the current
+         * position and normalized input height when changing modes. */
+        if (GetWindowRect(address, &bounds) &&
+            GetWindowRect(GetDlgItem(hwnd, IDC_LINK_TEXT), &display) &&
+            GetWindowRect(GetDlgItem(hwnd, IDC_LINK_BROWSE), &browse))
+        {
+            int right = file ? browse.left - MulDiv(display.right - display.left, 6, 328)
+                             : display.right;
+            if (right > bounds.left)
+                SetWindowPos(address, NULL, 0, 0, right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     SetDlgItemTextW(hwnd, IDC_LINK_TARGET_LABEL,
         bookmark ? (italian ? L"Segnalibro di destinazione:" : L"Target bookmark:") :
@@ -31615,6 +31628,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_INITMENUPOPUP:
         return OnInitPopupMenu( hWnd, wParam );
 
+    case WM_EXITSIZEMOVE:
+        /* Persist user-driven moves and resizes immediately, not just
+         * when this instance eventually closes. */
+        registry_set_winrect(hWnd);
+        break;
+
     case WM_SIZE:
         return OnSize( hWnd, wParam, lParam );
 
@@ -32107,6 +32126,20 @@ int CALLBACK WinMain(HINSTANCE hInstance, HINSTANCE hOldInstance, LPSTR szCmdPar
         nCmdShow = SW_SHOWMAXIMIZED;
     if (openingStartupFile) startupCover = rwp_show_loading_cover();
     ShowWindow(hMainWnd, nCmdShow);
+    /* Restore the saved normal rectangle using the same API that produced
+     * it. CreateWindowEx uses screen coordinates, while WINDOWPLACEMENT
+     * uses workspace coordinates, and the launcher may supply startup
+     * placement. Preserve the actual initial show state (including max). */
+    {
+        WINDOWPLACEMENT placement = {0};
+        placement.length = sizeof(placement);
+        if (GetWindowPlacement(hMainWnd, &placement) &&
+            !EqualRect(&placement.rcNormalPosition, &rc))
+        {
+            placement.rcNormalPosition = rc;
+            SetWindowPlacement(hMainWnd, &placement);
+        }
+    }
     if (startupCover && IsWindowVisible(startupCover)) UpdateWindow(startupCover);
 
     set_caption(NULL);

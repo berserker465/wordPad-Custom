@@ -35,6 +35,8 @@ static const WCHAR key_text[] = {'T','e','x','t',0};
 
 static const WCHAR var_file[] = {'F','i','l','e','%','d',0};
 static const WCHAR var_framerect[] = {'F','r','a','m','e','R','e','c','t',0};
+/* Keep custom main-window dimensions separate from legacy WordPad. */
+static const WCHAR var_mainframerect[] = L"CustomMainFrameRect";
 static const WCHAR var_barstate0[] = {'B','a','r','S','t','a','t','e','0',0};
 static const WCHAR var_wrap[] = {'W','r','a','p',0};
 static const WCHAR var_maximized[] = {'M','a','x','i','m','i','z','e','d',0};
@@ -245,6 +247,66 @@ void rwp_remember_dialog_position(HWND dialog, UINT positionId)
     rwp_restore_dialog_position(dialog, positionId);
 }
 
+/* WINDOWPLACEMENT.rcNormalPosition is in workspace coordinates. Keep it
+ * in that coordinate system until SetWindowPlacement restores it. */
+static BOOL rwp_valid_main_winrect(const RECT *rc)
+{
+    return rc->left >= -1000000 && rc->left <= 1000000 &&
+           rc->top >= -1000000 && rc->top <= 1000000 &&
+           rc->right >= -1000000 && rc->right <= 1000000 &&
+           rc->bottom >= -1000000 && rc->bottom <= 1000000 &&
+           rc->right - rc->left >= 480 && rc->bottom - rc->top >= 400;
+}
+
+/* Aero Snap and edge double-click sizing can leave rcNormalPosition at
+ * the pre-snap rectangle even though the window is not maximized. Save its
+ * actual outer bounds in that case, converting screen coordinates back to
+ * the workspace coordinates expected by SetWindowPlacement at startup. */
+static BOOL rwp_get_main_window_placement(HWND hwnd, WINDOWPLACEMENT *wp)
+{
+    RECT actual;
+    MONITORINFO monitor;
+
+    wp->length = sizeof(*wp);
+    if (!GetWindowPlacement(hwnd, wp)) return FALSE;
+    if (IsIconic(hwnd) || IsZoomed(hwnd)) return TRUE;
+
+    monitor.cbSize = sizeof(monitor);
+    if (GetWindowRect(hwnd, &actual) &&
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
+    {
+        OffsetRect(&actual, monitor.rcMonitor.left - monitor.rcWork.left,
+                            monitor.rcMonitor.top - monitor.rcWork.top);
+        wp->rcNormalPosition = actual;
+    }
+    return TRUE;
+}
+
+static void rwp_write_main_winrect(HKEY key, const WINDOWPLACEMENT *wp)
+{
+    /* A minimized, maximized or accidentally collapsed frame must not
+     * replace the last usable restored rectangle with unusable geometry. */
+    if (!rwp_valid_main_winrect(&wp->rcNormalPosition)) return;
+    RegSetValueExW(key, var_mainframerect, 0, REG_BINARY,
+                   (const BYTE *)&wp->rcNormalPosition, sizeof(RECT));
+    /* Maintain compatibility with older builds of WordPad(Custom). */
+    RegSetValueExW(key, var_framerect, 0, REG_BINARY,
+                   (const BYTE *)&wp->rcNormalPosition, sizeof(RECT));
+}
+
+void registry_set_winrect(HWND hwnd)
+{
+    HKEY key;
+    DWORD action;
+    WINDOWPLACEMENT wp = {0};
+
+    if (!hwnd || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+    if (!rwp_get_main_window_placement(hwnd, &wp)) return;
+    if (registry_get_handle(&key, &action, key_options) != ERROR_SUCCESS) return;
+    rwp_write_main_winrect(key, &wp);
+    RegCloseKey(key);
+}
+
 void registry_set_options(HWND hMainWnd)
 {
     HKEY hKey = 0;
@@ -252,33 +314,53 @@ void registry_set_options(HWND hMainWnd)
 
     if(registry_get_handle(&hKey, &action, key_options) == ERROR_SUCCESS)
     {
-        WINDOWPLACEMENT wp;
+        WINDOWPLACEMENT wp = {0};
         DWORD isMaximized;
 
-        wp.length = sizeof(WINDOWPLACEMENT);
-        GetWindowPlacement(hMainWnd, &wp);
-        isMaximized = (wp.showCmd == SW_SHOWMAXIMIZED);
-
-        RegSetValueExW(hKey, var_framerect, 0, REG_BINARY, (LPBYTE)&wp.rcNormalPosition, sizeof(RECT));
-        RegSetValueExW(hKey, var_maximized, 0, REG_DWORD, (LPBYTE)&isMaximized, sizeof(DWORD));
+        if (rwp_get_main_window_placement(hMainWnd, &wp))
+        {
+            isMaximized = (wp.showCmd == SW_SHOWMAXIMIZED);
+            rwp_write_main_winrect(hKey, &wp);
+            RegSetValueExW(hKey, var_maximized, 0, REG_DWORD,
+                           (LPBYTE)&isMaximized, sizeof(DWORD));
+        }
 
         registry_set_pagemargins(hKey);
         RegCloseKey(hKey);
     }
-
 }
 
-void registry_read_winrect(RECT* rc)
+static BOOL rwp_read_main_winrect(HKEY key, LPCWSTR name, RECT *rc)
 {
-    HKEY hKey = 0;
-    DWORD size = sizeof(RECT);
+    DWORD type, size = sizeof(*rc);
+    return RegQueryValueExW(key, name, 0, &type, (LPBYTE)rc, &size) == ERROR_SUCCESS &&
+           type == REG_BINARY && size == sizeof(*rc) && rwp_valid_main_winrect(rc);
+}
 
-    if(registry_get_handle(&hKey, 0, key_options) != ERROR_SUCCESS ||
-       RegQueryValueExW(hKey, var_framerect, 0, NULL, (LPBYTE)rc, &size) !=
-       ERROR_SUCCESS || size != sizeof(RECT))
-        SetRect(rc, 0, 0, 600, 300);
+void registry_read_winrect(RECT *rc)
+{
+    HKEY key;
+    RECT work;
+    LONG width, height, x, y;
+    BOOL valid = FALSE;
 
-    RegCloseKey(hKey);
+    if (registry_get_handle(&key, NULL, key_options) == ERROR_SUCCESS)
+    {
+        valid = rwp_read_main_winrect(key, var_mainframerect, rc);
+        if (!valid) valid = rwp_read_main_winrect(key, var_framerect, rc);
+        RegCloseKey(key);
+    }
+    if (valid) return;
+
+    /* Recover from the old small default or a malformed saved rectangle.
+     * The primary monitor's work area has origin (0,0) in workspace units. */
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+        SetRect(&work, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    width = MulDiv(work.right - work.left, 3, 4);
+    height = MulDiv(work.bottom - work.top, 3, 4);
+    x = (work.right - work.left - width) / 2;
+    y = (work.bottom - work.top - height) / 2;
+    SetRect(rc, x, y, x + width, y + height);
 }
 
 void registry_read_maximized(DWORD *bMaximized)
