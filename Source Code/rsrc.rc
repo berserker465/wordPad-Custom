@@ -64,6 +64,8 @@ IDB_SUPERSCRIPT_ICON BITMAP "res/superscript.bmp"
 IDB_SUBSCRIPT_ICON BITMAP "res/subscript.bmp"
 IDB_PASTE_PLAIN_ICON BITMAP "res/paste_plain.bmp"
 IDB_REMOVE_FORMATTING_ICON BITMAP "res/remove_format.bmp"
+IDB_MERGE_CELLS_ICON BITMAP "res/merge_cells.bmp"
+IDB_SPLIT_CELL_ICON BITMAP "res/split_cell.bmp"
 
 /* @makedep: wordpad.ico */
 IDI_WORDPAD ICON "res/wordpad.ico"

@@ -198,6 +198,8 @@
 #define ID_TABLE_COPY_BORDER_FORMAT 1637
 #define ID_TABLE_PASTE_BORDER_FORMAT 1638
 #define ID_INTERNAL_LINK_CHECK 1647
+#define ID_TABLE_MERGE_CELLS 1648
+#define ID_TABLE_SPLIT_CELL 1649
 #define ID_EDIT_CONTEXT_LINK 4900
 #define IDC_LINK_KIND_FILE 4910
 #define IDC_LINK_BROWSE 4911
@@ -635,6 +637,8 @@
 #define IDB_SUBSCRIPT_ICON 107
 #define IDB_PASTE_PLAIN_ICON 108
 #define IDB_REMOVE_FORMATTING_ICON 109
+#define IDB_MERGE_CELLS_ICON 110
+#define IDB_SPLIT_CELL_ICON 111
 
 #define IDI_WORDPAD 102
 
@@ -749,6 +753,7 @@ void rwp_append_remove_link_to_popup(HMENU popup, HWND editor, LONG cp);
 /* Shared with olecallback.c for context-menu table targeting. */
 BOOL rwp_set_table_context_for_popup(HWND editor, LONG cp);
 BOOL rwp_has_copied_cell_border_format(void);
+void rwp_append_table_merge_menu(HMENU menu, HWND editor, LONG clickedCp);
 void rwp_set_insert_context_for_popup(HWND editor, LONG cp);
 /* Register the clicked OLE object for the Export preview menu command. */
 BOOL rwp_prepare_object_export_context(HWND editor, LONG cp, void *clickedObject);

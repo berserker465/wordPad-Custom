@@ -284,6 +284,9 @@ static void rwp_startup_profile_write(void)
  * Right-clicking Rich Edit does not necessarily move the live caret/selection,
  * so table operations must remember the position that was actually clicked. */
 static LONG rwpTableContextCp = -1;
+static BOOL rwpTableMergeBusy = FALSE, rwpTableMergeDirty = TRUE;
+static DWORD rwpTableMergeStructureRevision;
+static void rwp_update_table_merge_buttons(HWND toolbar);
 
 /* RosBE's older Rich Edit headers predate the Windows 8 table insertion API.
  * Keep private, 4-byte-packed copies of the documented structures so this
@@ -935,6 +938,8 @@ static LPCWSTR toolbar_tooltip(int command)
     case ID_CAPSLOCK:         return italian ? L"Bloc Maiusc (Caps Lock)" : L"Caps Lock";
     case ID_DATETIME:         return italian ? L"Inserisci data e ora" : L"Insert date and time";
     case ID_INSERT_TABLE:     return italian ? L"Inserisci tabella" : L"Insert table";
+    case ID_TABLE_MERGE_CELLS: return italian ? L"Unisci celle" : L"Merge cells";
+    case ID_TABLE_SPLIT_CELL:  return italian ? L"Dividi cella" : L"Split cell";
     case ID_FORMAT_BOLD:      return italian ? L"Grassetto" : L"Bold";
     case ID_FORMAT_ITALIC:    return italian ? L"Corsivo" : L"Italic";
     case ID_FORMAT_UNDERLINE: return italian ? L"Sottolineato" : L"Underline";
@@ -997,7 +1002,8 @@ static void rwp_append_script_icons(HINSTANCE instance)
 /* Append 24px icon resources without reindexing the original toolbar sprites. */
 static void rwp_append_main_format_icons(HINSTANCE instance)
 {
-    static const UINT icons[] = { IDB_PASTE_PLAIN_ICON, IDB_REMOVE_FORMATTING_ICON };
+    static const UINT icons[] = { IDB_PASTE_PLAIN_ICON, IDB_REMOVE_FORMATTING_ICON,
+        IDB_MERGE_CELLS_ICON, IDB_SPLIT_CELL_ICON };
     SIZE_T i;
     if (!rwpMainImageList) return;
     for (i = 0; i < sizeof(icons) / sizeof(icons[0]); ++i)
@@ -3463,6 +3469,16 @@ static LRESULT CALLBACK rwp_rich_editor_proc(HWND window, UINT message,
         rwpRichFormattingChanged = TRUE;
     if (richPaste && !(GetWindowLongW(window, GWL_STYLE) & ES_READONLY))
         rwpRichFormattingChanged = TRUE;
+    /* Table availability cache: these messages may alter the physical table
+     * grid, even when Rich Edit does not send an EN_CHANGE notification. */
+    if (message == EM_INSERTTABLE || message == EM_SETTABLEPARMS ||
+        message == WM_PASTE || message == EM_PASTESPECIAL || message == EM_UNDO ||
+        message == WM_UNDO || message == EM_REDO || message == EM_STREAMIN ||
+        message == EM_SETTEXTEX || message == WM_SETTEXT)
+    {
+        ++rwpTableMergeStructureRevision;
+        rwpTableMergeDirty = TRUE;
+    }
     /* Native scrolling may copy overlay pixels. Refresh marker footprints
      * (including their scrolled locations), not the entire editor. */
     switch (message)
@@ -3881,12 +3897,17 @@ static void link_exclude_source_trailing_whitespace(LPCWSTR label)
  * AddSubrange (86) locally. */
 typedef struct RWP_TEXT_RANGE2 RWP_TEXT_RANGE2;
 typedef struct RWP_TEXT_RANGE2_VTABLE {
-    void *methods_before_GetURL[84];
+    void *methods_before_GetCount[71];
+    HRESULT (STDMETHODCALLTYPE *GetCount)(RWP_TEXT_RANGE2 *self, LONG *count);
+    void *methods_before_GetURL[12];
     HRESULT (STDMETHODCALLTYPE *GetURL)(RWP_TEXT_RANGE2 *self, BSTR *target);
     HRESULT (STDMETHODCALLTYPE *SetURL)(RWP_TEXT_RANGE2 *self, BSTR target);
     HRESULT (STDMETHODCALLTYPE *AddSubrange)(RWP_TEXT_RANGE2 *self,
                                                LONG cpActive, LONG cpAnchor,
                                                LONG activate);
+    void *methods_before_GetSubrange[8];
+    HRESULT (STDMETHODCALLTYPE *GetSubrange)(RWP_TEXT_RANGE2 *self,
+                                           LONG index, LONG *first, LONG *limit);
 } RWP_TEXT_RANGE2_VTABLE;
 struct RWP_TEXT_RANGE2 { const RWP_TEXT_RANGE2_VTABLE *lpVtbl; };
 
@@ -10520,18 +10541,19 @@ static BOOL rwp_patch_inline_picture_group(RTF_MEMORY *out, const char *group,
     return !out->failed;
 }
 
-static BOOL rwp_patch_rtf_with_original_images(RTF_MEMORY *mem)
+static BOOL rwp_patch_rtf_with_picture_slice(RTF_MEMORY *mem,
+        const RWP_ORIGINAL_INLINE_IMAGE *images, SIZE_T imageCount)
 {
     RTF_MEMORY out;
     const char *cursor, *end, *group, *stop;
     SIZE_T imageIndex = 0;
     LONG dummy;
-    if (!mem || !mem->data || !mem->used || !rwpOriginalImageCount) return TRUE;
+    if (!mem || !mem->data || !mem->used || !imageCount) return TRUE;
     /* If images were added/removed outside the file-picker path (e.g. OLE
      * drag/drop), the ordinal mapping is stale. Leave Rich Edit's current
      * pictures untouched rather than applying metadata to the wrong image. */
     if (rwp_count_inline_pictures_in_rtf(mem->data, mem->used) !=
-        rwpOriginalImageCount)
+        imageCount)
         return TRUE;
     ZeroMemory(&out, sizeof(out));
     cursor = (const char *)mem->data;
@@ -10576,9 +10598,9 @@ static BOOL rwp_patch_rtf_with_original_images(RTF_MEMORY *mem)
         if (!stop) break;
         if ((rwp_inline_group_has_keyword(group, stop, "\\pngblip") ||
              rwp_inline_group_has_keyword(group, stop, "\\jpegblip")) &&
-            imageIndex < rwpOriginalImageCount &&
+            imageIndex < imageCount &&
             rwp_patch_inline_picture_group(&out, group, stop,
-                                           &rwpOriginalImages[imageIndex]))
+                                           &images[imageIndex]))
         {
         }
         else
@@ -10604,6 +10626,11 @@ static BOOL rwp_patch_rtf_with_original_images(RTF_MEMORY *mem)
     return TRUE;
 }
 
+
+static BOOL rwp_patch_rtf_with_original_images(RTF_MEMORY *mem)
+{
+    return rwp_patch_rtf_with_picture_slice(mem, rwpOriginalImages, rwpOriginalImageCount);
+}
 static BOOL write_rtf_with_background(HANDLE hFile, RTF_MEMORY *mem)
 {
     SIZE_T insertion;
@@ -21955,6 +21982,10 @@ static LRESULT OnCreate( HWND hWnd )
     }
     AddSeparator(hToolBarWnd);
     AddButton(hToolBarWnd, 11, ID_DATETIME);
+    AddButton(hToolBarWnd, 16, ID_TABLE_MERGE_CELLS);
+    AddButton(hToolBarWnd, 17, ID_TABLE_SPLIT_CELL);
+    SendMessageW(hToolBarWnd, TB_ENABLEBUTTON, ID_TABLE_MERGE_CELLS, FALSE);
+    SendMessageW(hToolBarWnd, TB_ENABLEBUTTON, ID_TABLE_SPLIT_CELL, FALSE);
     AddButton(hToolBarWnd, 13, ID_INSERT_TABLE);
 
     rwp_disable_native_theme(hToolBarWnd);
@@ -21976,7 +22007,7 @@ static LRESULT OnCreate( HWND hWnd )
         SIZE extent = {0};
         SendMessageW(hToolBarWnd, TB_GETMAXSIZE, 0, (LPARAM)&extent);
         rwp_insert_ui_band(hReBarWnd, hToolBarWnd, BANDID_TOOLBAR,
-                           0, max(extent.cx, 678 + 94 + 16), 44, TRUE);
+                           0, max(extent.cx, 678 + 94 + 16 + 72), 44, TRUE);
     }
 
     /* Row 2: enlarged font/size editors and formatting icons. */
@@ -22189,6 +22220,7 @@ static LRESULT OnUser( HWND hWnd )
     SendMessageW(hwndFormatBar, TB_ENABLEBUTTON, ID_LINE_SPACING, from != to);
     SendMessageW(hwndToolBar, TB_ENABLEBUTTON, ID_INSERT_TABLE,
                  !(GetWindowLongW(hwndEditor, GWL_STYLE) & ES_READONLY));
+    rwp_update_table_merge_buttons(hwndToolBar);
     {
         BOOL overtype = FALSE;
         BOOL available = rwp_get_overtype_mode(&overtype);
@@ -22414,6 +22446,7 @@ static LRESULT OnNotify( HWND hWnd, LPARAM lParam)
 
     if (pHdr->code == EN_SELCHANGE)
     {
+        rwpTableMergeDirty = TRUE;
         rwp_bookmark_indicators_refresh(hwndEditor);
         if (rwpSearchBatchActive) return 1;
         update_font_list();
@@ -23900,6 +23933,8 @@ static LONG rwp_context_menu_char_position(HWND editor, LPARAM lParam)
 
 static void rwp_table_edit_succeeded(void)
 {
+    ++rwpTableMergeStructureRevision;
+    rwpTableMergeDirty = TRUE;
     rwpRichFormattingChanged = TRUE;
     SendMessageW(hEditorWnd, EM_SETMODIFY, TRUE, 0);
     SendMessageW(hMainWnd, WM_USER, 0, 0);
@@ -24266,11 +24301,10 @@ typedef struct _RWP_TABLE_ROW_RANGE
 /* Read the entire raw document once. Row positions are consecutive only when
  * end+2 == next.start; this is the crucial distinction between adjacent table
  * rows and independent tables with a paragraph in between. */
-static BOOL rwp_collect_table_rows(RWP_TABLE_ROW_RANGE **rowsOut,
-                                   SIZE_T *countOut)
+static BOOL rwp_parse_table_rows(const WCHAR *raw, LONG length,
+                                  RWP_TABLE_ROW_RANGE **rowsOut, SIZE_T *countOut)
 {
-    WCHAR *raw = NULL;
-    LONG length, i, start = -1;
+    LONG i, start = -1;
     SIZE_T count = 0, capacity = 0;
     UINT cells = 0;
     RWP_TABLE_ROW_RANGE *rows = NULL, *expanded;
@@ -24278,7 +24312,7 @@ static BOOL rwp_collect_table_rows(RWP_TABLE_ROW_RANGE **rowsOut,
 
     *rowsOut = NULL;
     *countOut = 0;
-    if (!rwp_get_raw_document(&raw, &length)) return FALSE;
+    if (!raw || length < 0) return FALSE;
     for (i = 0; i + 1 < length; i++)
     {
         if (raw[i] == 0xFFF9 && raw[i + 1] == L'\r')
@@ -24312,11 +24346,23 @@ static BOOL rwp_collect_table_rows(RWP_TABLE_ROW_RANGE **rowsOut,
         }
     }
     if (start >= 0) valid = FALSE;
-    HeapFree(GetProcessHeap(), 0, raw);
     if (!valid) { if (rows) HeapFree(GetProcessHeap(), 0, rows); return FALSE; }
     *rowsOut = rows;
     *countOut = count;
     return TRUE;
+}
+
+static BOOL rwp_collect_table_rows(RWP_TABLE_ROW_RANGE **rowsOut,
+                                   SIZE_T *countOut)
+{
+    WCHAR *raw = NULL;
+    LONG length;
+    BOOL result;
+    *rowsOut = NULL; *countOut = 0;
+    if (!rwp_get_raw_document(&raw, &length)) return FALSE;
+    result = rwp_parse_table_rows(raw, length, rowsOut, countOut);
+    HeapFree(GetProcessHeap(), 0, raw);
+    return result;
 }
 
 /* Resolve the clicked table and the user's selection. A selected range takes
@@ -26095,7 +26141,7 @@ static INT_PTR CALLBACK rwp_table_management_proc(HWND dialog, UINT message,
 }
 
 /* The row coordinate is a raw Rich Edit U+FFF9 delimiter index. */
-static BOOL rwp_management_get_row(LONG cp, RWP_TABLEROWPARMS *row,
+static BOOL rwp_management_get_row_for_editor(HWND editor, LONG cp, RWP_TABLEROWPARMS *row,
                                    RWP_TABLECELLPARMS cells[63])
 {
     ZeroMemory(row, sizeof(*row));
@@ -26105,9 +26151,2103 @@ static BOOL rwp_management_get_row(LONG cp, RWP_TABLEROWPARMS *row,
     row->cCell = 63;
     row->cRow = 1;
     row->cpStartRow = cp;
-    return (HRESULT)SendMessageW(hEditorWnd, EM_GETTABLEPARMS,
+    return (HRESULT)SendMessageW(editor, EM_GETTABLEPARMS,
                                  (WPARAM)row, (LPARAM)cells) == S_OK &&
            row->cCell > 0 && row->cCell <= 63;
+}
+
+static BOOL rwp_management_get_row(LONG cp, RWP_TABLEROWPARMS *row,
+                                   RWP_TABLECELLPARMS cells[63])
+{
+    return rwp_management_get_row_for_editor(hEditorWnd, cp, row, cells);
+}
+
+/* Merge and split real Rich Edit cells. Keep the underlying grid intact,
+ * so a split can recover the same widths and row/column divisions. A merge
+ * deliberately keeps only the first populated cell in row-major order. */
+#define RWP_MERGE_MAX_ROWS 255
+
+typedef struct RWP_MERGE_ROW
+{
+    RWP_TABLEROWPARMS row;
+    RWP_TABLECELLPARMS cells[63];
+} RWP_MERGE_ROW;
+
+typedef struct RWP_MERGE_PLAN
+{
+    WCHAR *raw;
+    LONG length;
+    RWP_TABLE_ROW_RANGE *rows;
+    SIZE_T count, first, last;
+    RWP_MERGE_ROW *grid;
+    const RWP_MERGE_ROW *wantedGrid; /* Exact original flags during inverse verification only. */
+    UINT top, bottom, left, right; /* Relative to first row of table. */
+    UINT command;
+} RWP_MERGE_PLAN;
+
+/* Temporary, content-free merge diagnostics. Report the first failing
+ * stage before rollback, without logging any of the user's document text. */
+static struct
+{
+    const WCHAR *stage;
+    const WCHAR *rollback;
+    WCHAR detail[384];
+    LONG clicked, selMin, selMax;
+    UINT top, bottom, left, right;
+    BOOL planReady;
+} rwpMergeDiag;
+
+static void rwp_merge_diag_stage(const WCHAR *stage)
+{
+    rwpMergeDiag.stage = stage;
+    rwpMergeDiag.detail[0] = 0;
+}
+
+/* Native TABLECELLPARMS flags represented as a simple bit mask. */
+#define RWP_TOM_VTOP_CELL 1L
+#define RWP_TOM_VLOW_CELL 2L
+#define RWP_TOM_HSTART_CELL 4L
+#define RWP_TOM_HCONT_CELL 8L
+
+static LONG rwp_merge_tom_flags(const RWP_TABLECELLPARMS *c)
+{
+    return (c->fMergeStart ? RWP_TOM_HSTART_CELL : 0) |
+           (c->fMergeCont ? RWP_TOM_HCONT_CELL : 0) |
+           (c->fMergeTop ? RWP_TOM_VTOP_CELL : 0) |
+           (c->fMergePrev ? RWP_TOM_VLOW_CELL : 0);
+}
+
+static void rwp_merge_unpack_tom_flags(RWP_TABLECELLPARMS *c, LONG flags)
+{
+    c->fMergeStart = !!(flags & RWP_TOM_HSTART_CELL);
+    c->fMergeCont = !!(flags & RWP_TOM_HCONT_CELL);
+    c->fMergeTop = !!(flags & RWP_TOM_VTOP_CELL);
+    c->fMergePrev = !!(flags & RWP_TOM_VLOW_CELL);
+}
+
+/* The user's diagnostic verified that EM_GETTABLEPARMS reads imported
+ * merge flags correctly for both horizontal and vertical merged cells. */
+static BOOL rwp_merge_read_row(const RWP_TABLE_ROW_RANGE *rr,
+                              RWP_TABLEROWPARMS *props,
+                              RWP_TABLECELLPARMS cells[63], BOOL diagnose)
+{
+    BOOL ok = rwp_management_get_row(rr->start, props, cells) &&
+              props->cCell == rr->cells && props->bTableLevel <= 1;
+    if (!ok && diagnose)
+        wsprintfW(rwpMergeDiag.detail, L"Row delimiter %ld; expected %u cells, got %u",
+                  rr->start, rr->cells, (unsigned)props->cCell);
+    return ok;
+}
+
+/* Compute the desired flags consistently for checking, merging and splitting. */
+static LONG rwp_merge_wanted_flags(const RWP_MERGE_PLAN *p, UINT r, UINT c)
+{
+    if (r < p->top || r > p->bottom || c < p->left || c > p->right)
+        return rwp_merge_tom_flags(&p->grid[r].cells[c]);
+    if (p->wantedGrid) return rwp_merge_tom_flags(&p->wantedGrid[r].cells[c]);
+    if (p->command == ID_TABLE_SPLIT_CELL) return 0;
+    return (p->right > p->left ? (c == p->left ? RWP_TOM_HSTART_CELL :
+                                 RWP_TOM_HCONT_CELL) : 0) |
+           (p->bottom > p->top ? (r == p->top ? RWP_TOM_VTOP_CELL :
+                                 RWP_TOM_VLOW_CELL) : 0);
+}
+
+static void rwp_merge_diag_raw(const RWP_MERGE_PLAN *plan,
+                               const WCHAR *expected, LONG length)
+{
+    WCHAR *actual = NULL;
+    LONG n = -1, mismatch = -1, i;
+    SIZE_T count = 0;
+    RWP_TABLE_ROW_RANGE *rows = NULL;
+    UINT cellCount = 0;
+    BOOL parsed = FALSE;
+    if (rwp_get_raw_document(&actual, &n))
+    {
+        for (i = 0; i < n && i < length; ++i)
+            if (actual[i] != expected[i]) { mismatch = i; break; }
+        if (mismatch < 0 && n != length) mismatch = min(n, length);
+        parsed = rwp_parse_table_rows(actual, n, &rows, &count);
+        if (parsed && count > plan->first+plan->top)
+            cellCount = rows[plan->first+plan->top].cells;
+    }
+    wsprintfW(rwpMergeDiag.detail,
+        L"Raw length: expected %ld, actual %ld\nFirst differing position: %ld\n"
+        L"Rows parsed: %d; expected %lu, actual %lu\n"
+        L"First target row cell count: expected %u, actual %u",
+        length, n, mismatch, (int)parsed, (unsigned long)plan->count,
+        (unsigned long)count, (unsigned)plan->grid[plan->top].row.cCell,
+        cellCount);
+    if (rows) HeapFree(GetProcessHeap(), 0, rows);
+    if (actual) HeapFree(GetProcessHeap(), 0, actual);
+}
+
+static void rwp_free_merge_plan(RWP_MERGE_PLAN *plan)
+{
+    if (plan->raw) HeapFree(GetProcessHeap(), 0, plan->raw);
+    if (plan->rows) HeapFree(GetProcessHeap(), 0, plan->rows);
+    if (plan->grid) HeapFree(GetProcessHeap(), 0, plan->grid);
+    ZeroMemory(plan, sizeof(*plan));
+}
+
+static BOOL rwp_merge_cell_is_merged(const RWP_TABLECELLPARMS *c)
+{
+    return c->fMergeStart || c->fMergeCont || c->fMergeTop || c->fMergePrev;
+}
+
+/* The OLE callback / fallback popup may be opened outside a selection.
+ * Only reuse a selection when the clicked position belongs to it. Native
+ * column selections use TOM2 subranges; do not treat their gaps as selected. */
+static BOOL rwp_merge_selection(LONG clicked, CHARRANGE ranges[RWP_MERGE_MAX_ROWS],
+                                UINT *rangeCount)
+{
+    static const IID range2IID = {0xC241F5E2, 0x7206, 0x11D8,
+        {0xA2,0xC7,0x00,0xA0,0xD1,0xD6,0xC6,0xB3}};
+    ITextSelection *sel = rwp_get_text_selection();
+    RWP_TEXT_RANGE2 *sel2 = NULL;
+    LONG count = 1, i;
+    BOOL okay = TRUE, hit = FALSE;
+    *rangeCount = 1;
+    SendMessageW(hEditorWnd, EM_EXGETSEL, 0, (LPARAM)&ranges[0]);
+    if (sel && SUCCEEDED(sel->lpVtbl->QueryInterface(sel, &range2IID,
+                                                      (void **)&sel2)) && sel2)
+    {
+        if (sel2->lpVtbl->GetCount(sel2, &count) != S_OK ||
+            count < 1 || count > RWP_MERGE_MAX_ROWS) okay = FALSE;
+        if (okay && count > 1)
+        {
+            for (i = 0; i < count; ++i)
+            {
+                /* Negative indexes enumerate in ascending character order,
+                 * rather than using the currently active subrange (0). */
+                if (sel2->lpVtbl->GetSubrange(sel2, -i-1,
+                        &ranges[i].cpMin, &ranges[i].cpMax) != S_OK ||
+                    ranges[i].cpMin < 0 || ranges[i].cpMax <= ranges[i].cpMin ||
+                    (i && ranges[i].cpMin < ranges[i-1].cpMax))
+                { okay = FALSE; break; }
+            }
+            if (okay) *rangeCount = (UINT)count;
+        }
+        ((IUnknown *)sel2)->lpVtbl->Release((IUnknown *)sel2);
+    }
+    if (sel) sel->lpVtbl->Release(sel);
+    if (!okay) return FALSE;
+    if (clicked >= 0)
+    {
+        for (i = 0; i < (LONG)*rangeCount; ++i)
+            if (clicked >= ranges[i].cpMin && clicked < ranges[i].cpMax)
+                hit = TRUE;
+        if (!hit)
+        {
+            ranges[0].cpMin = ranges[0].cpMax = clicked;
+            *rangeCount = 1;
+        }
+    }
+    return ranges[0].cpMin >= 0 && ranges[0].cpMax >= ranges[0].cpMin;
+}
+
+static BOOL rwp_merge_row_index(const RWP_MERGE_PLAN *p, LONG cp, UINT *index)
+{
+    SIZE_T i;
+    for (i = p->first; i <= p->last; ++i)
+        if (cp >= p->rows[i].start && cp < p->rows[i].end + 2)
+        {
+            *index = (UINT)(i - p->first);
+            return TRUE;
+        }
+    return FALSE;
+}
+
+/* Verify identical horizontal intervals on all rows of a rectangular merge.
+ * Do not change widths or pull unrelated cells in from irregular rows. */
+static BOOL rwp_merge_aligned(const RWP_MERGE_PLAN *p, UINT top, UINT bottom,
+                              UINT left, UINT right)
+{
+    const RWP_MERGE_ROW *base = &p->grid[top];
+    UINT r, c;
+    LONGLONG baseLeft = 0;
+    if (right >= base->row.cCell || base->row.fRTL) return FALSE;
+    for (c = 0; c < left; ++c) baseLeft += base->cells[c].dxWidth;
+    for (r = top; r <= bottom; ++r)
+    {
+        const RWP_MERGE_ROW *g = &p->grid[r];
+        LONGLONG rowLeft = 0;
+        if (g->row.fRTL || right >= g->row.cCell ||
+            g->row.dxIndent != base->row.dxIndent ||
+            g->row.nAlignment != base->row.nAlignment) return FALSE;
+        /* Center/right-justified irregular rows can have different origins
+         * even when dxIndent is equal. Check their complete width. */
+        if (g->row.nAlignment != 0 && r != top)
+        {
+            LONGLONG a = 0, b = 0;
+            for (c = 0; c < base->row.cCell; ++c) a += base->cells[c].dxWidth;
+            for (c = 0; c < g->row.cCell; ++c) b += g->cells[c].dxWidth;
+            if (a != b) return FALSE;
+        }
+        for (c = 0; c < left; ++c) rowLeft += g->cells[c].dxWidth;
+        if (rowLeft != baseLeft) return FALSE;
+        for (c = left; c <= right; ++c)
+            if (g->cells[c].dxWidth <= 0 ||
+                g->cells[c].dxWidth != base->cells[c].dxWidth) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL rwp_merge_horizontal_span(const RWP_MERGE_ROW *g, UINT column,
+                                       UINT *left, UINT *right)
+{
+    if (column >= g->row.cCell) return FALSE;
+    *left = *right = column;
+    while (*left > 0 && g->cells[*left].fMergeCont) --*left;
+    if (g->cells[*left].fMergeCont) return FALSE;
+    if (g->cells[*left].fMergeStart)
+    {
+        *right = *left;
+        while (*right + 1 < g->row.cCell && g->cells[*right+1].fMergeCont)
+            ++*right;
+        if (*right == *left || column > *right) return FALSE;
+    }
+    else if (*left != column) return FALSE;
+    return TRUE;
+}
+
+/* Resolve the complete merge group from any of its constituent cells.
+ * Only split a complete rectangular group, never half of a neighboring merge. */
+static BOOL rwp_merge_group(const RWP_MERGE_PLAN *p, UINT r, UINT c,
+                            UINT *top, UINT *bottom, UINT *left, UINT *right)
+{
+    UINT t, b, l, h, x, y, height = (UINT)(p->last - p->first + 1);
+    BOOL vertical, horizontal;
+    if (c >= p->grid[r].row.cCell ||
+        !rwp_merge_cell_is_merged(&p->grid[r].cells[c]) ||
+        !rwp_merge_horizontal_span(&p->grid[r], c, &l, &h)) return FALSE;
+    t = b = r;
+    while (p->grid[t].cells[l].fMergePrev)
+    {
+        UINT a, z;
+        if (!t || !rwp_merge_horizontal_span(&p->grid[t-1], l, &a, &z) ||
+            a != l || z != h) return FALSE;
+        --t;
+    }
+    vertical = p->grid[t].cells[l].fMergeTop != 0;
+    horizontal = h > l;
+    if (vertical)
+    {
+        b = t;
+        while (b+1 < height && l < p->grid[b+1].row.cCell &&
+               p->grid[b+1].cells[l].fMergePrev) ++b;
+        if (b == t || r > b) return FALSE;
+    }
+    else if (t != r) return FALSE;
+    if (!vertical && !horizontal) return FALSE;
+    if (!rwp_merge_aligned(p, t, b, l, h)) return FALSE;
+    for (y = t; y <= b; ++y)
+        for (x = l; x <= h; ++x)
+        {
+            const RWP_TABLECELLPARMS *cell = &p->grid[y].cells[x];
+            if (cell->fMergeStart != (horizontal && x == l) ||
+                cell->fMergeCont != (horizontal && x > l) ||
+                cell->fMergeTop != (vertical && y == t) ||
+                cell->fMergePrev != (vertical && y > t)) return FALSE;
+        }
+    *top = t; *bottom = b; *left = l; *right = h;
+    return TRUE;
+}
+
+/* A native character range can intersect only the anchor (or a covered
+ * physical cell) of a visible merged cell. Resolve that entire logical
+ * cell before deciding what was selected. Do not fill the bounding box:
+ * a missing unselected logical cell makes the union nonrectangular. */
+static BOOL rwp_merge_resolve_logical_selection(RWP_MERGE_PLAN *p,
+                                  ULONGLONG masks[RWP_MERGE_MAX_ROWS], UINT height)
+{
+    ULONGLONG resolved[RWP_MERGE_MAX_ROWS]={0};
+    UINT r,c,y,logical=0;
+    BOOL singleMerged=FALSE;
+    p->top=height;p->left=63;p->bottom=p->right=0;
+    for (r=0;r<height;++r)
+    {
+        for (c=0;c<p->grid[r].row.cCell;++c)
+        {
+            ULONGLONG bit=(ULONGLONG)1<<c,groupMask;
+            UINT t=r,b=r,l=c,h=c;
+            BOOL merged;
+            if (!(masks[r]&bit) || (resolved[r]&bit)) continue;
+            merged=rwp_merge_cell_is_merged(&p->grid[r].cells[c]);
+            if (merged && !rwp_merge_group(p,r,c,&t,&b,&l,&h)) return FALSE;
+            if (h>=63 || b>=height) return FALSE;
+            groupMask=(((ULONGLONG)1<<(h-l+1))-1)<<l;
+            for (y=t;y<=b;++y)
+            {
+                /* Conflicting native merge descriptions are not editable. */
+                if (resolved[y]&groupMask) return FALSE;
+                masks[y]|=groupMask;
+                resolved[y]|=groupMask;
+            }
+            if (t<p->top) p->top=t;
+            if (b>p->bottom) p->bottom=b;
+            if (l<p->left) p->left=l;
+            if (h>p->right) p->right=h;
+            ++logical;
+            singleMerged=merged;
+        }
+    }
+    if (!logical || p->top>=height || p->left>p->right) return FALSE;
+    for (r=p->top;r<=p->bottom;++r)
+    {
+        if (p->right>=p->grid[r].row.cCell) return FALSE;
+        for (c=p->left;c<=p->right;++c)
+            if (!(masks[r]&((ULONGLONG)1<<c))) return FALSE;
+    }
+    if (!rwp_merge_aligned(p,p->top,p->bottom,p->left,p->right)) return FALSE;
+    if (logical==1)
+    {
+        if (!singleMerged) return FALSE;
+        p->command=ID_TABLE_SPLIT_CELL;
+    }
+    else p->command=ID_TABLE_MERGE_CELLS;
+    return TRUE;
+}
+
+static BOOL rwp_build_merge_plan_internal(LONG clicked, RWP_MERGE_PLAN *p,
+                                 const WCHAR **reason)
+{
+    CHARRANGE ranges[RWP_MERGE_MAX_ROWS];
+    ULONGLONG masks[RWP_MERGE_MAX_ROWS] = {0};
+    UINT n, i, r, c, ra, rb, ca, cb, height;
+    SIZE_T k;
+    LONG probe;
+    ZeroMemory(p, sizeof(*p));
+    if (reason) *reason = L"Read native selection/subranges";
+    if (!hEditorWnd || !rwp_merge_selection(clicked, ranges, &n)) return FALSE;
+    probe = ranges[0].cpMin;
+    if (reason) *reason = L"Read raw document and table delimiters";
+    /* EM_GETTABLEPARMS requires a row delimiter, not the current caret. */
+    if (!rwp_get_raw_document(&p->raw, &p->length) ||
+        !rwp_parse_table_rows(p->raw, p->length, &p->rows, &p->count) || !p->count) goto invalid;
+    for (k = 0; k < p->count; ++k)
+        if (probe >= p->rows[k].start && probe < p->rows[k].end + 2) break;
+    if (reason) *reason = L"Locate selected table";
+    if (k == p->count) goto invalid;
+    p->first = p->last = k;
+    while (p->first && p->rows[p->first-1].end+2 == p->rows[p->first].start)
+        --p->first;
+    while (p->last+1 < p->count && p->rows[p->last].end+2 == p->rows[p->last+1].start)
+        ++p->last;
+    height = (UINT)(p->last - p->first + 1);
+    if (reason) *reason = L"Read native row geometry and merge flags";
+    if (height > RWP_MERGE_MAX_ROWS) goto invalid;
+    p->grid = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, height * sizeof(*p->grid));
+    if (!p->grid) goto invalid;
+    for (r = 0; r < height; ++r)
+    {
+        RWP_MERGE_ROW *g = &p->grid[r];
+        const RWP_TABLE_ROW_RANGE *rr = &p->rows[p->first+r];
+        if (!rwp_merge_read_row(rr, &g->row, g->cells, reason != NULL)) goto invalid;
+    }
+    if (reason) *reason = L"Resolve selected cells and validate rectangle";
+    for (i = 0; i < n; ++i)
+    {
+        LONG lim = ranges[i].cpMax > ranges[i].cpMin ?
+                   ranges[i].cpMax-1 : ranges[i].cpMin;
+        if (!rwp_merge_row_index(p, ranges[i].cpMin, &ra) ||
+            !rwp_merge_row_index(p, lim, &rb) || rb < ra) goto invalid;
+        ca = rwp_cell_at_position(p->raw, &p->rows[p->first+ra], ranges[i].cpMin);
+        cb = rwp_cell_at_position(p->raw, &p->rows[p->first+rb], lim);
+        /* A native disjoint subrange can span rows when it represents a
+         * vertically merged logical cell. Accept it only if both endpoints
+         * resolve to the SAME complete group, rather than filling gaps in
+         * a disjoint selection with unrelated cells. */
+        if (n>1 && ra!=rb)
+        {
+            UINT t1,b1,l1,h1,t2,b2,l2,h2;
+            if (!rwp_merge_group(p,ra,ca,&t1,&b1,&l1,&h1) ||
+                !rwp_merge_group(p,rb,cb,&t2,&b2,&l2,&h2) ||
+                t1!=t2 || b1!=b2 || l1!=l2 || h1!=h2) goto invalid;
+            masks[ra]|=(ULONGLONG)1<<ca;
+            continue;
+        }
+        if (ca > cb) { c = ca; ca = cb; cb = c; }
+        /* A contiguous drag has rectangular endpoints, as in the
+         * existing Table Management column-span logic. */
+        for (r = ra; r <= rb; ++r)
+        {
+            if (cb >= p->grid[r].row.cCell) goto invalid;
+            for (c = ca; c <= cb; ++c) masks[r] |= (ULONGLONG)1 << c;
+        }
+    }
+    if (reason) *reason=L"Resolve complete logical cells and validate rectangular union";
+    if (!rwp_merge_resolve_logical_selection(p,masks,height)) goto invalid;
+    return TRUE;
+invalid:
+    rwp_free_merge_plan(p);
+    return FALSE;
+}
+
+static BOOL rwp_build_merge_plan(LONG clicked,RWP_MERGE_PLAN *p,const WCHAR **reason)
+{
+    UINT r,c;
+    if (clicked<0) return rwp_build_merge_plan_internal(clicked,p,reason);
+    if (rwp_build_merge_plan_internal(-1,p,NULL))
+    {
+        if (rwp_merge_row_index(p,clicked,&r) && r>=p->top && r<=p->bottom)
+        {
+            c=rwp_cell_at_position(p->raw,&p->rows[p->first+r],clicked);
+            if (c>=p->left && c<=p->right) return TRUE;
+        }
+        rwp_free_merge_plan(p);
+    }
+    return rwp_build_merge_plan_internal(clicked,p,reason);
+}
+
+void rwp_append_table_merge_menu(HMENU menu, HWND editor, LONG clickedCp)
+{
+    RWP_MERGE_PLAN plan;
+    BOOL italian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ITALIAN;
+    UINT flags;
+    if (!menu || editor != hEditorWnd || clickedCp < 0 || rwpTableMergeBusy ||
+        !rwp_build_merge_plan(clickedCp, &plan, NULL)) return;
+    flags = MF_STRING | ((SendMessageW(editor, EM_GETOPTIONS, 0, 0) & ECO_READONLY)
+                       ? MF_GRAYED : 0);
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, flags, plan.command, plan.command == ID_TABLE_MERGE_CELLS
+        ? (italian ? L"Unisci celle" : L"Merge cells")
+        : (italian ? L"Dividi cella" : L"Split cell"));
+    rwp_free_merge_plan(&plan);
+}
+
+static void rwp_update_table_merge_buttons(HWND toolbar)
+{
+    static DWORD revision, structuralRevision, rowRevision;
+    static BOOL readonly, valid, rowCacheValid;
+    static UINT available;
+    static RWP_TABLE_ROW_RANGE *cachedRows;
+    static SIZE_T cachedCount;
+    RWP_MERGE_PLAN plan;
+    CHARRANGE selection;
+    SIZE_T i;
+    BOOL ro, candidate = FALSE;
+    if (!toolbar || !hEditorWnd || rwpTableMergeBusy) return;
+    ro = (SendMessageW(hEditorWnd, EM_GETOPTIONS, 0, 0) & ECO_READONLY) != 0;
+    if (!valid || rwpTableMergeDirty || revision != rwpFindDocumentRevision || ro != readonly)
+    {
+        available = 0;
+        if (!ro)
+        {
+            /* Cache row coordinates by revision. In a document with no
+             * tables, ordinary character edits cannot introduce a table;
+             * structure-changing editor messages invalidate that empty cache. */
+            if (!rowCacheValid || structuralRevision != rwpTableMergeStructureRevision ||
+                (cachedCount && rowRevision != rwpFindDocumentRevision))
+            {
+                if (cachedRows) HeapFree(GetProcessHeap(), 0, cachedRows);
+                cachedRows = NULL; cachedCount = 0;
+                rowCacheValid = rwp_collect_table_rows(&cachedRows, &cachedCount);
+                structuralRevision = rwpTableMergeStructureRevision;
+                rowRevision = rwpFindDocumentRevision;
+            }
+            SendMessageW(hEditorWnd, EM_EXGETSEL, 0, (LPARAM)&selection);
+            for (i = 0; i < cachedCount; ++i)
+                if (selection.cpMin >= cachedRows[i].start &&
+                    selection.cpMin < cachedRows[i].end+2) { candidate = TRUE; break; }
+            if (candidate && rwp_build_merge_plan(-1, &plan, NULL))
+            {
+                available = plan.command;
+                rwp_free_merge_plan(&plan);
+            }
+        }
+        revision = rwpFindDocumentRevision;
+        readonly = ro;
+        rwpTableMergeDirty = FALSE;
+        valid = TRUE;
+    }
+    SendMessageW(toolbar, TB_ENABLEBUTTON, ID_TABLE_MERGE_CELLS,
+                 available == ID_TABLE_MERGE_CELLS);
+    SendMessageW(toolbar, TB_ENABLEBUTTON, ID_TABLE_SPLIT_CELL,
+                 available == ID_TABLE_SPLIT_CELL);
+}
+
+/* Physical continuation characters are owned by RichEdit's merge
+ * representation, not by the visible cells' editable text ranges. */
+static BOOL rwp_merge_content_ranges(const RWP_MERGE_PLAN *p,RWP_COPY_CELL_RANGE *ranges)
+{
+    UINT r,c;
+    SIZE_T i=0;
+    for (r=p->top;r<=p->bottom;++r)
+        for (c=p->left;c<=p->right;++c,++i)
+        {
+            const RWP_TABLECELLPARMS *cell=&p->grid[r].cells[c];
+            if (!rwp_source_cell_bounds(p->raw,p->length,&p->rows[p->first+r],c,
+                                        &ranges[i].start,&ranges[i].end,NULL)) return FALSE;
+            if (p->command==ID_TABLE_MERGE_CELLS && (cell->fMergeCont || cell->fMergePrev))
+                ranges[i].end=ranges[i].start;
+        }
+    return TRUE;
+}
+
+/* Generate the exact expected raw document from the selected cell ranges.
+ * Cell and row terminators are copied unchanged; only the chosen content
+ * is relocated. This is also the post-edit check against data loss outside
+ * the cells the user asked to merge. */
+static WCHAR *rwp_merge_expected_text(const RWP_MERGE_PLAN *p,
+                                      const RWP_COPY_CELL_RANGE *ranges,
+                                      SIZE_T count, SIZE_T keep, LONG *length)
+{
+    WCHAR *out = HeapAlloc(GetProcessHeap(), 0,
+                            ((SIZE_T)p->length + 1) * sizeof(*out));
+    LONG source = 0, dest = 0, keepLength = ranges[keep].end-ranges[keep].start;
+    SIZE_T i;
+    if (!out) return NULL;
+    for (i = 0; i < count; ++i)
+    {
+        LONG n = ranges[i].start-source;
+        if (n < 0 || ranges[i].end < ranges[i].start || ranges[i].end > p->length)
+        { HeapFree(GetProcessHeap(), 0, out); return NULL; }
+        memcpy(out+dest, p->raw+source, (SIZE_T)n*sizeof(*out)); dest += n;
+        if (i == 0)
+        {
+            memcpy(out+dest, p->raw+ranges[keep].start, (SIZE_T)keepLength*sizeof(*out));
+            dest += keepLength;
+        }
+        source = ranges[i].end;
+    }
+    memcpy(out+dest, p->raw+source, (SIZE_T)(p->length-source)*sizeof(*out));
+    dest += p->length-source;
+    out[dest] = 0; *length = dest;
+    return out;
+}
+
+static BOOL rwp_merge_raw_matches(const WCHAR *expected, LONG length)
+{
+    WCHAR *actual = NULL;
+    LONG actualLength;
+    BOOL same = rwp_get_raw_document(&actual, &actualLength) &&
+        actualLength == length && !memcmp(actual, expected, (SIZE_T)length*sizeof(*actual));
+    if (actual) HeapFree(GetProcessHeap(), 0, actual);
+    return same;
+}
+
+/* Raw text/flags do not capture all character and paragraph formatting.
+ * Include the pre-edit native RTF fingerprint when deciding whether a
+ * failed operation can be safely left alone or was fully undone. */
+static ULONGLONG rwp_merge_rtf_fingerprint(const RTF_MEMORY *mem)
+{
+    ULONGLONG hash = 14695981039346656037ULL;
+    SIZE_T i;
+    for (i = 0; i < mem->used; ++i)
+    {
+        hash ^= mem->data[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static BOOL rwp_merge_native_rtf_matches(ULONGLONG fingerprint, SIZE_T size)
+{
+    RTF_MEMORY current = {0};
+    EDITSTREAM stream;
+    BOOL same;
+    ZeroMemory(&stream, sizeof(stream));
+    stream.dwCookie = (DWORD_PTR)&current;
+    stream.pfnCallback = stream_out_memory;
+    SendMessageW(hEditorWnd, EM_STREAMOUT, SF_RTF, (LPARAM)&stream);
+    same = !stream.dwError && !current.failed && current.data &&
+           current.used == size && rwp_merge_rtf_fingerprint(&current) == fingerprint;
+    if (current.data) HeapFree(GetProcessHeap(), 0, current.data);
+    return same;
+}
+
+static BOOL rwp_merge_same_structure(const RWP_MERGE_PLAN *p,
+                                    RWP_TABLE_ROW_RANGE **out, SIZE_T *count)
+{
+    SIZE_T i;
+    if (!rwp_collect_table_rows(out, count) || *count != p->count) return FALSE;
+    for (i = 0; i < *count; ++i)
+        if ((*out)[i].cells != p->rows[i].cells ||
+            (i+1 < *count && (((*out)[i].end+2 == (*out)[i+1].start) !=
+                              (p->rows[i].end+2 == p->rows[i+1].start))))
+            return FALSE;
+    return TRUE;
+}
+
+/* Check every row's merge properties and dimensions, including neighboring
+ * cells. Refuse an engine build that normalized away the physical grid. */
+static BOOL rwp_merge_check_flags(const RWP_MERGE_PLAN *p,
+                         const RWP_TABLE_ROW_RANGE *rows, BOOL changed,
+                         BOOL diagnose)
+{
+    UINT r, c;
+    for (r = 0; r <= p->last-p->first; ++r)
+    {
+        RWP_TABLEROWPARMS row;
+        RWP_TABLECELLPARMS cells[63];
+        const RWP_MERGE_ROW *original = &p->grid[r];
+        BOOL gotRow = rwp_merge_read_row(&rows[p->first+r], &row, cells, diagnose);
+        if (!gotRow || row.cCell != original->row.cCell ||
+            row.dxIndent != original->row.dxIndent || row.nAlignment != original->row.nAlignment)
+        {
+            if (diagnose && !rwpMergeDiag.detail[0])
+                wsprintfW(rwpMergeDiag.detail,
+                    L"Row %u, native row read succeeded: %d\n"
+                    L"Cells: expected %u, actual %u\nIndent: expected %ld, actual %ld\n"
+                    L"Alignment: expected %u, actual %u",
+                    r+1, (int)gotRow, (unsigned)original->row.cCell, (unsigned)row.cCell,
+                    original->row.dxIndent, row.dxIndent,
+                    (unsigned)original->row.nAlignment, (unsigned)row.nAlignment);
+            return FALSE;
+        }
+        for (c = 0; c < row.cCell; ++c)
+        {
+            RWP_TABLECELLPARMS wanted = original->cells[c];
+            if (changed)
+                rwp_merge_unpack_tom_flags(&wanted, rwp_merge_wanted_flags(p, r, c));
+            if (cells[c].dxWidth != wanted.dxWidth ||
+                cells[c].fMergeStart != wanted.fMergeStart || cells[c].fMergeCont != wanted.fMergeCont ||
+                cells[c].fMergeTop != wanted.fMergeTop || cells[c].fMergePrev != wanted.fMergePrev)
+            {
+                if (diagnose)
+                    wsprintfW(rwpMergeDiag.detail,
+                        L"Row %u, cell %u\nWidth: expected %ld, actual %ld\n"
+                        L"Flags (H-start, H-cont, V-top, V-cont):\n"
+                        L"Expected: %u,%u,%u,%u\nActual: %u,%u,%u,%u",
+                        r+1, c+1, wanted.dxWidth, cells[c].dxWidth,
+                        (unsigned)wanted.fMergeStart, (unsigned)wanted.fMergeCont,
+                        (unsigned)wanted.fMergeTop, (unsigned)wanted.fMergePrev,
+                        (unsigned)cells[c].fMergeStart, (unsigned)cells[c].fMergeCont,
+                        (unsigned)cells[c].fMergeTop, (unsigned)cells[c].fMergePrev);
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+/* RichEdit's RTF reader preserves the physical grid for the four standard
+ * merge controls. The native editing messages do not reliably apply them.
+ * Rewrite only cell-property tokens; copy every other source byte verbatim.
+ * A paragraph, hyperlink field, picture payload or escaped literal resembling
+ * a table command must never be treated as an actual row definition. */
+static BOOL rwp_merge_rtf_append(RTF_MEMORY *out, const BYTE *data, SIZE_T length)
+{
+    LONG written = 0;
+    if (length > 256u*1024u*1024u) return FALSE;
+    return !stream_out_memory((DWORD_PTR)out, (LPBYTE)data, (LONG)length, &written)
+           && (SIZE_T)written == length;
+}
+
+static LONG rwp_merge_rtf_flag(const BYTE *word, SIZE_T length)
+{
+    if (rwp_rtf_word_is(word, length, "clmgf")) return RWP_TOM_HSTART_CELL;
+    if (rwp_rtf_word_is(word, length, "clmrg")) return RWP_TOM_HCONT_CELL;
+    if (rwp_rtf_word_is(word, length, "clvmgf")) return RWP_TOM_VTOP_CELL;
+    if (rwp_rtf_word_is(word, length, "clvmrg")) return RWP_TOM_VLOW_CELL;
+    return 0;
+}
+
+static BOOL rwp_merge_rtf_emit_flags(RTF_MEMORY *out, LONG flags)
+{
+    if ((flags & RWP_TOM_HSTART_CELL) &&
+        !rwp_merge_rtf_append(out, (const BYTE *)"\\clmgf", 6)) return FALSE;
+    if ((flags & RWP_TOM_HCONT_CELL) &&
+        !rwp_merge_rtf_append(out, (const BYTE *)"\\clmrg", 6)) return FALSE;
+    if ((flags & RWP_TOM_VTOP_CELL) &&
+        !rwp_merge_rtf_append(out, (const BYTE *)"\\clvmgf", 7)) return FALSE;
+    if ((flags & RWP_TOM_VLOW_CELL) &&
+        !rwp_merge_rtf_append(out, (const BYTE *)"\\clvmrg", 7)) return FALSE;
+    return TRUE;
+}
+
+/* Only horizontal continuation cell terminators receive the workaround.
+ * Vertical continuation flags alone do not contribute to this horizontal
+ * layout bug; leave those rows' independent heights alone. */
+static BOOL rwp_merge_font_cell(const RWP_MERGE_PLAN *p, SIZE_T row, UINT cell)
+{
+    UINT rel;
+    LONG flags;
+    if (row < p->first+p->top || row > p->first+p->bottom ||
+        cell < p->left || cell > p->right) return FALSE;
+    rel=(UINT)(row-p->first);
+    flags=p->command==ID_TABLE_MERGE_CELLS ?
+        rwp_merge_wanted_flags(p,rel,cell) :
+        rwp_merge_tom_flags(&p->grid[rel].cells[cell]);
+    return (flags & RWP_TOM_HCONT_CELL)!=0;
+}
+
+/* Scope the font size to a cell mark (or run of consecutive cell marks).
+ * The user verified {\fs2\cell...} on the affected RTF. Braces restore
+ * all character formatting before the next visible cell or paragraph. */
+static BOOL rwp_merge_emit_cell_font(RTF_MEMORY *out, const BYTE *rtf,
+                                     SIZE_T start, SIZE_T end, LONG halfPoints)
+{
+    char control[40];
+    int len=snprintf(control,sizeof(control),"{\\fs%ld",(long)halfPoints);
+    return len>0 && len<(int)sizeof(control) &&
+        rwp_merge_rtf_append(out,(const BYTE *)control,(SIZE_T)len) &&
+        rwp_merge_rtf_append(out,rtf+start,end-start) &&
+        rwp_merge_rtf_append(out,(const BYTE *)"}",1);
+}
+
+static BOOL rwp_merge_rewrite_rtf_ex(const RTF_MEMORY *source, RTF_MEMORY *out,
+                            const RWP_MERGE_PLAN *plan, SIZE_T first, SIZE_T rowCount,
+                            SIZE_T *failureOffset, SIZE_T *failureRow,
+                            UINT *failureCell, BOOL rewriteFlags, LONG fontHalfPoints)
+{
+    const BYTE *rtf = source->data;
+    SIZE_T size = source->used, i = 0, last = 0, row = 0;
+    SIZE_T edits = 0, fontEdits = 0, expectedFontEdits = 0, rr;
+    UINT cell = 0, contentCell = 0, depth = 0, cc;
+    LONG originalFlags = 0;
+    BOOL definition = FALSE, hadDefinition = FALSE;
+    *failureOffset = *failureRow = 0;
+    *failureCell = 0;
+    ZeroMemory(out, sizeof(*out));
+    if (!rtf || size < 6 || size > 256u*1024u*1024u ||
+        memcmp(rtf, "{\\rtf", 5) || !rowCount || first > plan->count ||
+        rowCount > plan->count-first || fontHalfPoints<0) return FALSE;
+    if (fontHalfPoints)
+        for (rr=first;rr<first+rowCount;++rr)
+            for (cc=0;cc<plan->rows[rr].cells;++cc)
+                if (rwp_merge_font_cell(plan,rr,cc)) ++expectedFontEdits;
+
+    while (i < size)
+    {
+        SIZE_T token = i, word, len;
+        BYTE ch = rtf[i++];
+        LONG flag;
+        BOOL targeted;
+        if (ch == '{')
+        {
+            /* The field result, image, object and other non-story groups
+             * are opaque. Their entire contents survive byte-for-byte. */
+            if (depth && (rwp_bookmark_rtf_skip_destination((const char *)rtf, size, token) ||
+                   rwp_bookmark_rtf_group_is((const char *)rtf, size, token, "field")))
+            {
+                SIZE_T stop = rtf_group_end((const char *)rtf, size, token);
+                if (stop <= token || stop > size) goto fail;
+                i = stop;
+                continue;
+            }
+            if (++depth > 4096) goto fail;
+            continue;
+        }
+        if (ch == '}')
+        {
+            if (!depth) goto fail;
+            if (--depth == 0)
+            {
+                /* A returned RTF stream may include terminal whitespace. */
+                while (i < size && (rtf[i] == '\r' || rtf[i] == '\n' ||
+                       rtf[i] == ' ' || rtf[i] == '\t' || rtf[i] == 0)) ++i;
+                if (i != size) goto fail;
+                break;
+            }
+            continue;
+        }
+        if (ch != '\\') continue;
+        if (i >= size) goto fail;
+        if (!rwp_rtf_ascii_letter(rtf[i]))
+        {
+            if (rtf[i++] == '\'')
+            {
+                if (size-i < 2) goto fail;
+                i += 2;
+            }
+            continue;
+        }
+        word = i;
+        while (i < size && rwp_rtf_ascii_letter(rtf[i])) ++i;
+        len = i-word;
+        if (rwp_rtf_word_is(rtf+word, len, "bin"))
+        {
+            SIZE_T bytes = 0, start = i;
+            while (i < size && rtf[i] >= '0' && rtf[i] <= '9')
+            {
+                UINT digit = rtf[i++]-'0';
+                if (bytes > (size-digit)/10) goto fail;
+                bytes = bytes*10+digit;
+            }
+            if (i == start) goto fail;
+            if (i < size && rtf[i] == ' ') ++i;
+            if (bytes > size-i) goto fail;
+            i += bytes;
+            continue;
+        }
+        if (i < size && rtf[i] == '-') ++i;
+        while (i < size && rtf[i] >= '0' && rtf[i] <= '9') ++i;
+        if (i < size && rtf[i] == ' ') ++i;
+
+        if (rwp_rtf_word_is(rtf+word, len, "nestrow") ||
+            rwp_rtf_word_is(rtf+word, len, "nestcell") ||
+            rwp_rtf_word_is(rtf+word, len, "nesttableprops")) goto fail;
+        if (rwp_rtf_word_is(rtf+word, len, "trowd"))
+        {
+            if (row >= rowCount || (definition && cell != plan->rows[first+row].cells))
+                goto fail;
+            definition = hadDefinition = TRUE;
+            cell = 0;
+            originalFlags = 0;
+            continue;
+        }
+        if (rwp_rtf_word_is(rtf+word, len, "row"))
+        {
+            if (row >= rowCount || !hadDefinition || cell != plan->rows[first+row].cells ||
+                (fontHalfPoints && contentCell != plan->rows[first+row].cells))
+                goto fail;
+            ++row;
+            definition = hadDefinition = FALSE;
+            cell = contentCell = 0;
+            originalFlags = 0;
+            continue;
+        }
+        if (definition && (rwp_rtf_word_is(rtf+word, len, "pard") ||
+                           rwp_rtf_word_is(rtf+word, len, "intbl") ||
+                           rwp_rtf_word_is(rtf+word, len, "cell")))
+        {
+            if (cell != plan->rows[first+row].cells) goto fail;
+            definition = FALSE;
+        }
+        if (fontHalfPoints && rwp_rtf_word_is(rtf+word,len,"cell"))
+        {
+            UINT run=1;
+            SIZE_T end=i;
+            if (row>=rowCount || !hadDefinition || contentCell>=plan->rows[first+row].cells)
+                goto fail;
+            if (rwp_merge_font_cell(plan,first+row,contentCell))
+            {
+                /* Match the tested scoped run for consecutive empty cells.
+                 * If any formatting token/group occurs between marks, scope
+                 * the marks separately instead of touching that formatting. */
+                while (contentCell+run<plan->rows[first+row].cells &&
+                       rwp_merge_font_cell(plan,first+row,contentCell+run) &&
+                       size-end>=5 && !memcmp(rtf+end,"\\cell",5) &&
+                       (end+5==size || (!rwp_rtf_ascii_letter(rtf[end+5]) &&
+                         rtf[end+5]!='-' && !(rtf[end+5]>='0' && rtf[end+5]<='9'))))
+                {
+                    end+=5;
+                    if (end<size && rtf[end]==' ') ++end;
+                    ++run;
+                }
+                if (!rwp_merge_rtf_append(out,rtf+last,token-last) ||
+                    !rwp_merge_emit_cell_font(out,rtf,token,end,fontHalfPoints))
+                    goto fail;
+                last=i=end;
+                fontEdits+=run;
+            }
+            contentCell+=run;
+            continue;
+        }
+        flag = rwp_merge_rtf_flag(rtf+word, len);
+        targeted = row < rowCount && first+row >= plan->first+plan->top &&
+                   first+row <= plan->first+plan->bottom &&
+                   cell >= plan->left && cell <= plan->right;
+        if (flag)
+        {
+            if (!definition || row >= rowCount ||
+                cell >= plan->rows[first+row].cells) goto fail;
+            originalFlags |= flag;
+            if (targeted && rewriteFlags)
+            {
+                if (!rwp_merge_rtf_append(out, rtf+last, token-last)) goto fail;
+                last = i; /* Remove only the original target merge flag. */
+            }
+        }
+        else if (rwp_rtf_word_is(rtf+word, len, "cellx"))
+        {
+            if (!definition || row >= rowCount ||
+                cell >= plan->rows[first+row].cells) goto fail;
+            if (targeted)
+            {
+                UINT rel = (UINT)(first+row-plan->first);
+                if (originalFlags != rwp_merge_tom_flags(&plan->grid[rel].cells[cell]))
+                    goto fail;
+                if (rewriteFlags)
+                {
+                    if (!rwp_merge_rtf_append(out,rtf+last,token-last) ||
+                        !rwp_merge_rtf_emit_flags(out,rwp_merge_wanted_flags(plan,rel,cell)))
+                        goto fail;
+                    last=token;
+                }
+                ++edits;
+            }
+            ++cell;
+            originalFlags = 0;
+        }
+    }
+    if (depth || row != rowCount || hadDefinition || fontEdits!=expectedFontEdits ||
+        edits < (SIZE_T)(plan->bottom-plan->top+1)*(plan->right-plan->left+1) ||
+        !rwp_merge_rtf_append(out, rtf+last, size-last)) goto fail;
+    return TRUE;
+fail:
+    *failureOffset = i;
+    *failureRow = first+row;
+    *failureCell = cell;
+    if (out->data) HeapFree(GetProcessHeap(), 0, out->data);
+    ZeroMemory(out, sizeof(*out));
+    return FALSE;
+}
+
+/* Existing exact flag-only transform remains the inverse check. */
+static BOOL rwp_merge_rewrite_rtf(const RTF_MEMORY *source, RTF_MEMORY *out,
+                            const RWP_MERGE_PLAN *plan, SIZE_T first, SIZE_T rowCount,
+                            SIZE_T *failureOffset, SIZE_T *failureRow, UINT *failureCell)
+{
+    return rwp_merge_rewrite_rtf_ex(source,out,plan,first,rowCount,
+               failureOffset,failureRow,failureCell,TRUE,0);
+}
+
+static BOOL rwp_merge_style_rtf(const RTF_MEMORY *source, RTF_MEMORY *out,
+                            const RWP_MERGE_PLAN *plan, SIZE_T first, SIZE_T rowCount,
+                            SIZE_T *failureOffset, SIZE_T *failureRow, UINT *failureCell,
+                            LONG fontHalfPoints)
+{
+    return rwp_merge_rewrite_rtf_ex(source,out,plan,first,rowCount,
+               failureOffset,failureRow,failureCell,FALSE,fontHalfPoints);
+}
+
+static BOOL rwp_merge_stream_out(HWND editor, WPARAM format, RTF_MEMORY *out)
+{
+    EDITSTREAM stream;
+    ZeroMemory(out, sizeof(*out));
+    ZeroMemory(&stream, sizeof(stream));
+    stream.dwCookie = (DWORD_PTR)out;
+    stream.pfnCallback = stream_out_memory;
+    SendMessageW(editor, EM_STREAMOUT, format, (LPARAM)&stream);
+    return !stream.dwError && !out->failed && out->data && out->used;
+}
+
+static BOOL rwp_merge_stream_in(HWND editor, const RTF_MEMORY *rtf, WPARAM format)
+{
+    EDITSTREAM stream;
+    RTF_INPUT_MEMORY input;
+    SIZE_T remaining;
+    if (!rtf || !rtf->data || !rtf->used) return FALSE;
+    ZeroMemory(&stream, sizeof(stream));
+    input.data = rtf->data;
+    input.size = rtf->used;
+    input.pos = 0;
+    stream.dwCookie = (DWORD_PTR)&input;
+    stream.pfnCallback = stream_in_memory;
+    SendMessageW(editor, EM_STREAMIN, format, (LPARAM)&stream);
+    remaining = input.pos;
+    /* The RTF reader can terminate at the closing root group rather than
+     * request the trailing CR/LF/NUL of a native EM_STREAMOUT export. */
+    while (remaining < input.size &&
+           (input.data[remaining] == 0 || input.data[remaining] == '\r' ||
+            input.data[remaining] == '\n' || input.data[remaining] == ' ' ||
+            input.data[remaining] == '\t')) ++remaining;
+    if (stream.dwError || !input.pos || remaining != input.size)
+    {
+        wsprintfW(rwpMergeDiag.detail,
+            L"RTF input: error 0x%08lX; read %lu of %lu bytes",
+            (unsigned long)stream.dwError, (unsigned long)input.pos,
+            (unsigned long)input.size);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void rwp_merge_free_rtf(RTF_MEMORY *rtf)
+{
+    if (rtf->data) HeapFree(GetProcessHeap(), 0, rtf->data);
+    ZeroMemory(rtf, sizeof(*rtf));
+}
+
+#ifndef EM_SETUNDOLIMIT
+#define EM_SETUNDOLIMIT (WM_USER + 82)
+#endif
+
+static HWND rwp_merge_scratch_editor(void)
+{
+    RECT window = {0, 0, 1000, 600}, format = {0};
+    DWORD style = (DWORD)GetWindowLongW(hEditorWnd, GWL_STYLE);
+    DWORD extended = (DWORD)GetWindowLongW(hEditorWnd, GWL_EXSTYLE);
+    UINT zoomNum = 0, zoomDen = 0;
+    HWND editor;
+    GetWindowRect(hEditorWnd, &window);
+    /* Match the live RichEdit's layout rather than importing a wide table
+     * into a 1x1-pixel popup. Do not copy WS_VISIBLE or the live callbacks. */
+    editor = CreateWindowExW(extended & WS_EX_CLIENTEDGE, L"RICHEDIT50W", L"",
+        WS_CHILD | (style & (ES_SELECTIONBAR | ES_MULTILINE | ES_AUTOVSCROLL |
+        ES_AUTOHSCROLL | ES_WANTRETURN | ES_NOHIDESEL | WS_VSCROLL | WS_HSCROLL)),
+        0, 0, max(1, window.right-window.left), max(1, window.bottom-window.top),
+        hMainWnd, NULL, GetModuleHandleW(NULL), NULL);
+    if (editor)
+    {
+        SendMessageW(editor, EM_EXLIMITTEXT, 0, 0x7ffffffe);
+        SendMessageW(editor, EM_SETUNDOLIMIT, 100, 0);
+        SendMessageW(editor, EM_SETEDITSTYLEEX, 0, SES_EX_HANDLEFRIENDLYURL);
+        SendMessageW(editor, EM_AUTOURLDETECT, FALSE, 0);
+        if (SendMessageW(hEditorWnd, EM_GETZOOM, (WPARAM)&zoomNum, (LPARAM)&zoomDen))
+            SendMessageW(editor, EM_SETZOOM, zoomNum, zoomDen);
+        SendMessageW(hEditorWnd, EM_GETRECT, 0, (LPARAM)&format);
+        if (format.right > format.left && format.bottom > format.top)
+            SendMessageW(editor, EM_SETRECTNP, 0, (LPARAM)&format);
+    }
+    else
+        wsprintfW(rwpMergeDiag.detail, L"CreateWindowExW failed: %lu",
+                  (unsigned long)GetLastError());
+    return editor;
+}
+
+/* A same-engine RTF reload may normalize the implicit final paragraph.
+ * Accept that only when the UNCHANGED source was imported, and only if
+ * the complete shared prefix matches and the difference is terminal CRs.
+ * All merge and Undo checks must then match the imported baseline exactly;
+ * the real editor must still match its original raw document exactly. */
+static BOOL rwp_merge_same_story_tail(const WCHAR *a, LONG na,
+                                      const WCHAR *b, LONG nb, LONG afterTables)
+{
+    LONG common = min(na, nb), i;
+    const WCHAR *longer = na > nb ? a : b;
+    if (common < afterTables || memcmp(a, b, (SIZE_T)common*sizeof(*a))) return FALSE;
+    for (i = common; i < max(na, nb); ++i)
+        if (longer[i] != L'\r') return FALSE;
+    return TRUE;
+}
+
+/* Compare the raw story by cell AFTER a full, independent reversible RTF
+ * comparison has proved that the reference preserves every cell's contents
+ * and formatting. RichEdit can insert internal characters in merged cells
+ * that are not present in the RTF at all. Never assume a particular sentinel
+ * value. Allow raw representation changes only inside cells whose merge
+ * flags or logical merge group actually change; outside them the complete
+ * raw story must be exact.
+ * The reference's raw story then becomes the exact candidate expectation. */
+static BOOL rwp_merge_same_cell_story(const RWP_MERGE_PLAN *before,
+                                    const RWP_TABLE_ROW_RANGE *oldRows,
+                                    const RWP_MERGE_PLAN *after,
+                                    const RWP_TABLE_ROW_RANGE *newRows)
+{
+    LONG a = 0, b = 0;
+    SIZE_T r;
+    if (before->count != after->count) return FALSE;
+    for (r = 0; r < before->count; ++r)
+    {
+        UINT c;
+        LONG oldStart, oldEnd, oldTerm, newStart, newEnd, newTerm;
+        const RWP_TABLE_ROW_RANGE *oldRow = &oldRows[r], *newRow = &newRows[r];
+        if (oldRow->cells != newRow->cells ||
+            oldRow->start-a != newRow->start-b ||
+            memcmp(before->raw+a,after->raw+b,(SIZE_T)(oldRow->start-a)*sizeof(WCHAR)))
+        {
+            wsprintfW(rwpMergeDiag.detail,L"Row %lu: grid or text outside cells differs",
+                      (unsigned long)r+1);
+            return FALSE;
+        }
+        a = oldRow->start+2; b = newRow->start+2;
+        for (c = 0; c < oldRow->cells; ++c)
+        {
+            BOOL target = r >= before->first+before->top &&
+                          r <= before->first+before->bottom &&
+                          c >= before->left && c <= before->right;
+            LONG oldFlags=target ?
+                rwp_merge_tom_flags(&before->grid[r-before->first].cells[c]) : 0;
+            BOOL flagsChange=target &&
+                (oldFlags!=rwp_merge_wanted_flags(before,(UINT)(r-before->first),c) ||
+                 (before->command==ID_TABLE_MERGE_CELLS && oldFlags!=0));
+            if (!rwp_source_cell_bounds(before->raw,before->length,oldRow,c,
+                                        &oldStart,&oldEnd,&oldTerm) ||
+                !rwp_source_cell_bounds(after->raw,after->length,newRow,c,
+                                        &newStart,&newEnd,&newTerm))
+                return FALSE;
+            /* The RTF reverse check is mandatory before this function.
+             * Validate the physical cell bounds even in changed cells, but
+             * compare raw characters only where the native flags are unchanged.
+             * A genuine inserted character would change the reversible RTF,
+             * and is therefore rejected before reaching this point. */
+            if (oldStart!=a || newStart!=b ||
+                (!flagsChange && (oldTerm-oldStart!=newTerm-newStart ||
+                 memcmp(before->raw+oldStart,after->raw+newStart,
+                        (SIZE_T)(oldTerm-oldStart)*sizeof(WCHAR)))))
+            {
+                wsprintfW(rwpMergeDiag.detail,
+                    L"Row %lu, cell %u: unchanged cell differs (raw length %ld -> %ld)",
+                    (unsigned long)r+1,c+1,oldTerm-oldStart,newTerm-newStart);
+                return FALSE;
+            }
+            a=oldTerm+1; b=newTerm+1;
+        }
+        /* Include the row end and any characters between the last cell
+         * and its outer delimiter. Row starts/ends may shift but their
+         * structural characters and all inter-row text must be unchanged. */
+        if (oldRow->end+2-a != newRow->end+2-b ||
+            memcmp(before->raw+a,after->raw+b,(SIZE_T)(oldRow->end+2-a)*sizeof(WCHAR)))
+        {
+            wsprintfW(rwpMergeDiag.detail,L"Row %lu: row-end structure differs",
+                      (unsigned long)r+1);
+            return FALSE;
+        }
+        a=oldRow->end+2; b=newRow->end+2;
+    }
+    if (before->length-a != after->length-b ||
+        memcmp(before->raw+a,after->raw+b,(SIZE_T)(before->length-a)*sizeof(WCHAR)))
+    {
+        lstrcpyW(rwpMergeDiag.detail,L"Text after the final table differs");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Once independently validated, the reference's actual raw story is the
+ * exact post-merge expectation. Row CPs can shift when RichEdit adds or
+ * removes internal cell markers. Read old geometry at OLD row coordinates. */
+static BOOL rwp_merge_validate_editor(HWND editor, HWND baseline,
+                                  const RWP_MERGE_PLAN *p,
+                                  const RWP_TABLE_ROW_RANGE *rows,
+                                  const RWP_MERGE_PLAN *expected,
+                                  const RWP_TABLE_ROW_RANGE *expectedRows, BOOL changed)
+{
+    WCHAR *raw = NULL;
+    LONG length = 0, i;
+    RWP_TABLE_ROW_RANGE *found = NULL;
+    SIZE_T count = 0, r;
+    BOOL ok = FALSE;
+    if (!rwp_get_raw_text_for_editor(editor, &raw, &length))
+    {
+        lstrcpyW(rwpMergeDiag.detail, L"Could not read the raw story");
+        goto done;
+    }
+    if (length != expected->length ||
+        memcmp(raw, expected->raw, (SIZE_T)length*sizeof(*raw)))
+    {
+        for (i = 0; i < min(length,expected->length) && raw[i] == expected->raw[i]; ++i) {}
+        wsprintfW(rwpMergeDiag.detail,
+            L"Raw story: expected %ld, actual %ld; first difference CP %ld",
+            expected->length, length, i);
+        goto done;
+    }
+    if (!rwp_parse_table_rows(raw, length, &found, &count) || count != p->count)
+    {
+        wsprintfW(rwpMergeDiag.detail, L"Row count: expected %lu, actual %lu",
+            (unsigned long)p->count, (unsigned long)count);
+        goto done;
+    }
+    for (r = 0; r < count; ++r)
+    {
+        RWP_TABLEROWPARMS actual, original;
+        RWP_TABLECELLPARMS cells[63], before[63];
+        UINT c;
+        if (found[r].start != expectedRows[r].start || found[r].end != expectedRows[r].end ||
+            found[r].cells != expectedRows[r].cells ||
+            found[r].cells != rows[r].cells)
+        {
+            wsprintfW(rwpMergeDiag.detail,
+                L"Row %lu bounds: expected %ld-%ld (%u cells), actual %ld-%ld (%u cells)",
+                (unsigned long)r+1,expectedRows[r].start,expectedRows[r].end,expectedRows[r].cells,
+                found[r].start,found[r].end,found[r].cells);
+            goto done;
+        }
+        if (!rwp_management_get_row_for_editor(editor, found[r].start, &actual, cells) ||
+            !rwp_management_get_row_for_editor(baseline, rows[r].start, &original, before))
+        {
+            wsprintfW(rwpMergeDiag.detail, L"Read native row %lu at CP %ld failed",
+                (unsigned long)r+1,found[r].start);
+            goto done;
+        }
+        if (actual.cCell != original.cCell || actual.cCell != found[r].cells ||
+            actual.dxIndent != original.dxIndent || actual.nAlignment != original.nAlignment)
+        {
+            wsprintfW(rwpMergeDiag.detail,
+                L"Row %lu: cells expected %u, actual %u; indent expected %ld, actual %ld; alignment expected %u, actual %u",
+                (unsigned long)r+1,(unsigned)original.cCell,(unsigned)actual.cCell,
+                original.dxIndent,actual.dxIndent,
+                (unsigned)original.nAlignment,(unsigned)actual.nAlignment);
+            goto done;
+        }
+        for (c = 0; c < actual.cCell; ++c)
+        {
+            LONG wanted = rwp_merge_tom_flags(&before[c]);
+            if (r >= p->first && r <= p->last)
+            {
+                UINT relative = (UINT)(r-p->first);
+                wanted = changed ? rwp_merge_wanted_flags(p, relative, c) :
+                         rwp_merge_tom_flags(&p->grid[relative].cells[c]);
+            }
+            if (cells[c].dxWidth != before[c].dxWidth ||
+                rwp_merge_tom_flags(&cells[c]) != wanted)
+            {
+                wsprintfW(rwpMergeDiag.detail,
+                    L"Row %lu, cell %u: width expected %ld, actual %ld; flags expected %ld, actual %ld",
+                    (unsigned long)r+1,c+1,before[c].dxWidth,cells[c].dxWidth,
+                    wanted,rwp_merge_tom_flags(&cells[c]));
+                goto done;
+            }
+        }
+    }
+    ok = TRUE;
+done:
+    if (found) HeapFree(GetProcessHeap(), 0, found);
+    if (raw) HeapFree(GetProcessHeap(), 0, raw);
+    return ok;
+}
+
+static BOOL rwp_merge_same_rtf(const RTF_MEMORY *a, const RTF_MEMORY *b)
+{
+    return a->data && b->data && a->used == b->used &&
+           !memcmp(a->data, b->data, a->used);
+}
+
+/* Selection import may produce a different spelling of identical RTF
+ * (e.g. redundant paragraph resets). Compare both after the same import
+ * and export, without dropping any formatting, fields or picture data. */
+static BOOL rwp_merge_equivalent_rtf(const RTF_MEMORY *a, const RTF_MEMORY *b)
+{
+    HWND ea = NULL, eb = NULL;
+    RTF_MEMORY ca = {0}, cb = {0};
+    BOOL equal = rwp_merge_same_rtf(a,b);
+    if (equal) return TRUE;
+    ea = rwp_merge_scratch_editor();
+    eb = rwp_merge_scratch_editor();
+    equal = ea && eb && rwp_merge_stream_in(ea,a,SF_RTF) &&
+        rwp_merge_stream_in(eb,b,SF_RTF) &&
+        rwp_merge_stream_out(ea,SF_RTF,&ca) && rwp_merge_stream_out(eb,SF_RTF,&cb) &&
+        rwp_merge_same_rtf(&ca,&cb);
+    if (ea) DestroyWindow(ea);
+    if (eb) DestroyWindow(eb);
+    rwp_merge_free_rtf(&ca);
+    rwp_merge_free_rtf(&cb);
+    if (!equal && !rwpMergeDiag.detail[0])
+        lstrcpyW(rwpMergeDiag.detail,L"Canonical RTF streams differ");
+    return equal;
+}
+
+/* Prove that the imported reference contains exactly the same RTF contents
+ * and formatting after reversing ONLY its merge flags. This is mandatory
+ * before accepting any change in the raw representation of merged cells. */
+static BOOL rwp_merge_verify_reversible_rtf(const RTF_MEMORY *original,
+                                     const RTF_MEMORY *merged,
+                                     const RWP_MERGE_PLAN *p)
+{
+    RWP_MERGE_PLAN inverse = *p;
+    RTF_MEMORY restored = {0};
+    SIZE_T n = p->last-p->first+1, offset=0, row=0;
+    UINT r,c,cell=0;
+    BOOL ok=FALSE;
+    inverse.grid=HeapAlloc(GetProcessHeap(),0,n*sizeof(*inverse.grid));
+    if (!inverse.grid) return FALSE;
+    memcpy(inverse.grid,p->grid,n*sizeof(*inverse.grid));
+    inverse.command=p->command==ID_TABLE_MERGE_CELLS ?
+                    ID_TABLE_SPLIT_CELL : ID_TABLE_MERGE_CELLS;
+    /* Combining existing merge groups is not reversible using a single
+     * Split or Merge command. Restore the exact previous native flags. */
+    inverse.wantedGrid=p->grid;
+    for (r=p->top;r<=p->bottom;++r)
+        for (c=p->left;c<=p->right;++c)
+        {
+            rwp_merge_unpack_tom_flags(&inverse.grid[r].cells[c],
+                                       rwp_merge_wanted_flags(p,r,c));
+            if (rwp_merge_wanted_flags(&inverse,r,c)!=
+                rwp_merge_tom_flags(&p->grid[r].cells[c]))
+                goto done;
+        }
+    if (!rwp_merge_rewrite_rtf(merged,&restored,&inverse,0,p->count,&offset,&row,&cell))
+    {
+        wsprintfW(rwpMergeDiag.detail,L"Reverse RTF rewrite: row %lu cell %u at byte %lu",
+                  (unsigned long)row+1,cell+1,(unsigned long)offset);
+        goto done;
+    }
+    ok=rwp_merge_equivalent_rtf(original,&restored);
+done:
+    HeapFree(GetProcessHeap(),0,inverse.grid);
+    rwp_merge_free_rtf(&restored);
+    return ok;
+}
+
+/* RichEdit can canonicalize a font change differently in a merged cell
+ * than in an unmerged one. If reversing the styled reference does not
+ * produce byte-equivalent canonical RTF, prove it by the opposite order:
+ * first independently verify the old, flag-only merge, then apply exactly
+ * the scoped font change to that canonical reference. No arbitrary RTF
+ * differences are ignored; both paths must yield the same document. */
+static BOOL rwp_merge_verify_styled_reference(const RTF_MEMORY *original,
+                                    const RTF_MEMORY *expectedRtf,
+                                    const RWP_MERGE_PLAN *p, LONG halfPoints)
+{
+    RTF_MEMORY flagged={0}, canonical={0}, styled={0};
+    RWP_MERGE_PLAN after=*p;
+    HWND editor=NULL;
+    SIZE_T n=p->last-p->first+1,offset=0,row=0;
+    UINT r,c,cell=0;
+    BOOL ok=FALSE;
+    if (!halfPoints) return FALSE;
+    after.grid=HeapAlloc(GetProcessHeap(),0,n*sizeof(*after.grid));
+    if (!after.grid) return FALSE;
+    memcpy(after.grid,p->grid,n*sizeof(*after.grid));
+    after.command=p->command==ID_TABLE_MERGE_CELLS ?
+                  ID_TABLE_SPLIT_CELL : ID_TABLE_MERGE_CELLS;
+    after.wantedGrid=NULL;
+    for (r=p->top;r<=p->bottom;++r)
+        for (c=p->left;c<=p->right;++c)
+            rwp_merge_unpack_tom_flags(&after.grid[r].cells[c],
+                                       rwp_merge_wanted_flags(p,r,c));
+    if (!rwp_merge_rewrite_rtf(original,&flagged,p,0,p->count,&offset,&row,&cell))
+        goto done;
+    editor=rwp_merge_scratch_editor();
+    if (!editor || !rwp_merge_stream_in(editor,&flagged,SF_RTF) ||
+        !rwp_merge_stream_out(editor,SF_RTF,&canonical) ||
+        !rwp_merge_verify_reversible_rtf(original,&canonical,p))
+        goto done;
+    if (!rwp_merge_style_rtf(&canonical,&styled,&after,0,p->count,
+                              &offset,&row,&cell,halfPoints))
+    {
+        wsprintfW(rwpMergeDiag.detail,L"Reference font scope: row %lu cell %u at byte %lu",
+                  (unsigned long)row+1,cell+1,(unsigned long)offset);
+        goto done;
+    }
+    ok=rwp_merge_equivalent_rtf(&styled,expectedRtf);
+done:
+    if (editor) DestroyWindow(editor);
+    HeapFree(GetProcessHeap(),0,after.grid);
+    rwp_merge_free_rtf(&flagged);
+    rwp_merge_free_rtf(&canonical);
+    rwp_merge_free_rtf(&styled);
+    return ok;
+}
+
+static ITextDocument *rwp_merge_begin_scratch_edit(HWND editor)
+{
+    static const IID documentIID = {0x8CC497C0, 0xA1DF, 0x11CE,
+        {0x80,0x98,0x00,0xAA,0x00,0x47,0xBE,0x5D}};
+    IRichEditOle *ole = NULL;
+    ITextDocument *document = NULL;
+    HRESULT hr;
+    if (!SendMessageW(editor, EM_GETOLEINTERFACE, 0, (LPARAM)&ole) || !ole)
+        return NULL;
+    hr = ole->lpVtbl->QueryInterface(ole, &documentIID, (void **)&document);
+    ole->lpVtbl->Release(ole);
+    if (FAILED(hr) || !document) return NULL;
+    hr = document->lpVtbl->BeginEditCollection(document);
+    if (hr != S_OK)
+    {
+        document->lpVtbl->Release(document);
+        return NULL;
+    }
+    return document;
+}
+
+/* Selection-only import is undoable on supported builds. Never use live
+ * whole-document EM_STREAMIN (SF_RTF without SFF_SELECTION) for a merge. */
+static BOOL rwp_merge_replace_selection(HWND editor, const CHARRANGE *target,
+                                    const RTF_MEMORY *replacement, BOOL deleteFirst)
+{
+    CHARRANGE actual;
+    SendMessageW(editor, EM_EXSETSEL, 0, (LPARAM)target);
+    SendMessageW(editor, EM_EXGETSEL, 0, (LPARAM)&actual);
+    if (actual.cpMin != target->cpMin ||
+        (target->cpMax >= 0 && actual.cpMax != target->cpMax) ||
+        actual.cpMin >= actual.cpMax) return FALSE;
+    if (deleteFirst)
+    {
+        SendMessageW(editor, EM_REPLACESEL, TRUE, (LPARAM)L"");
+        SendMessageW(editor, EM_EXGETSEL, 0, (LPARAM)&actual);
+        if (actual.cpMin != actual.cpMax) return FALSE;
+    }
+    return rwp_merge_stream_in(editor, replacement, SF_RTF | SFF_SELECTION);
+}
+
+/* Copy already-imported merged RTF through TOM1's formatted-range
+ * replacement as a separate fallback. Unlike ITextRow, this operates on
+ * ordinary text ranges and does not ask the engine to edit merge flags. */
+static ITextRange *rwp_merge_document_range(HWND editor, LONG first, LONG last)
+{
+    static const IID documentIID = {0x8CC497C0, 0xA1DF, 0x11CE,
+        {0x80,0x98,0x00,0xAA,0x00,0x47,0xBE,0x5D}};
+    IRichEditOle *ole = NULL;
+    ITextDocument *document = NULL;
+    ITextRange *range = NULL;
+    HRESULT hr = E_FAIL;
+    LONG actualFirst = -1, actualLast = -1;
+    if (!SendMessageW(editor, EM_GETOLEINTERFACE, 0, (LPARAM)&ole) || !ole)
+        return NULL;
+    hr = ole->lpVtbl->QueryInterface(ole, &documentIID, (void **)&document);
+    if (SUCCEEDED(hr) && document)
+        hr = document->lpVtbl->Range(document, first, last, &range);
+    if (document) document->lpVtbl->Release(document);
+    ole->lpVtbl->Release(ole);
+    if (FAILED(hr) || !range ||
+        FAILED(range->lpVtbl->GetStart(range, &actualFirst)) ||
+        FAILED(range->lpVtbl->GetEnd(range, &actualLast)) ||
+        first != actualFirst || last != actualLast)
+    {
+        if (range) range->lpVtbl->Release(range);
+        return NULL;
+    }
+    return range;
+}
+
+static BOOL rwp_merge_copy_formatted(HWND editor, HWND reference,
+                                    const CHARRANGE *target, LONG length, const CHARRANGE *source, LONG referenceLength)
+{
+    LONG end = target->cpMax < 0 ? length : target->cpMax;
+    LONG referenceEnd = source->cpMax < 0 ? referenceLength : source->cpMax;
+    ITextRange *from = rwp_merge_document_range(reference, source->cpMin, referenceEnd);
+    ITextRange *to = rwp_merge_document_range(editor, target->cpMin, end);
+    BOOL ok = from && to && to->lpVtbl->SetFormattedText(to, from) == S_OK;
+    if (to) to->lpVtbl->Release(to);
+    if (from) from->lpVtbl->Release(from);
+    return ok;
+}
+
+/* Check preceding native Undo history as well as Undo of our replacement.
+ * Two separate harmless scratch edits restore the original raw text but
+ * leave history that an accidentally destructive stream-in would erase. */
+static BOOL rwp_merge_seed_undo(HWND editor, HWND baseline, const RWP_MERGE_PLAN *p,
+                                const RWP_TABLE_ROW_RANGE *rows, LONG *markerCp)
+{
+    CHARRANGE at, after;
+    at.cpMin = at.cpMax = p->length;
+    SendMessageW(editor, EM_EXSETSEL, 0, (LPARAM)&at);
+    SendMessageW(editor, EM_STOPGROUPTYPING, 0, 0);
+    SendMessageW(editor, EM_REPLACESEL, TRUE, (LPARAM)L"X");
+    SendMessageW(editor, EM_EXGETSEL, 0, (LPARAM)&after);
+    if (after.cpMin != after.cpMax || after.cpMin <= 0 ||
+        !SendMessageW(editor, EM_CANUNDO, 0, 0)) return FALSE;
+    at.cpMin = after.cpMin-1;
+    at.cpMax = after.cpMin;
+    *markerCp = at.cpMin;
+    SendMessageW(editor, EM_EXSETSEL, 0, (LPARAM)&at);
+    SendMessageW(editor, EM_STOPGROUPTYPING, 0, 0);
+    SendMessageW(editor, EM_REPLACESEL, TRUE, (LPARAM)L"");
+    SendMessageW(editor, EM_STOPGROUPTYPING, 0, 0);
+    return SendMessageW(editor, EM_CANUNDO, 0, 0) &&
+           rwp_merge_validate_editor(editor, baseline, p, rows, p, rows, FALSE);
+}
+
+static BOOL rwp_merge_verify_seed_history(HWND editor, HWND baseline, const RWP_MERGE_PLAN *p,
+                        const RWP_TABLE_ROW_RANGE *rows, LONG markerCp)
+{
+    WCHAR *raw = NULL;
+    LONG length = 0;
+    BOOL ok;
+    if (markerCp < 0 || markerCp > p->length ||
+        !SendMessageW(editor, EM_UNDO, 0, 0)) return FALSE;
+    ok = rwp_get_raw_text_for_editor(editor, &raw, &length) &&
+         length == p->length+1 && raw[markerCp] == L'X' &&
+         !memcmp(raw, p->raw, (SIZE_T)markerCp*sizeof(*raw)) &&
+         !memcmp(raw+markerCp+1, p->raw+markerCp,
+                 (SIZE_T)(p->length-markerCp)*sizeof(*raw));
+    if (raw) HeapFree(GetProcessHeap(), 0, raw);
+    return ok && SendMessageW(editor, EM_CANUNDO, 0, 0) &&
+           SendMessageW(editor, EM_UNDO, 0, 0) &&
+           rwp_merge_validate_editor(editor, baseline, p, rows, p, rows, FALSE);
+}
+
+/* Existing bookmarks outside a selected table can safely track the edit.
+ * A whole-document selection, or a selection containing bookmark anchors,
+ * can destroy their live ranges on Undo. Refuse those particular candidates
+ * instead of sacrificing bookmark data or changing the native Undo system. */
+static BOOL rwp_merge_bookmarks_outside(const CHARRANGE *target)
+{
+    int i;
+    for (i = 0; i < rwpBookmarkCount; ++i)
+    {
+        LONG first, last;
+        ITextRange *range = rwpBookmarks[i].range;
+        if (target->cpMax < 0 || !range ||
+            FAILED(range->lpVtbl->GetStart(range, &first)) ||
+            FAILED(range->lpVtbl->GetEnd(range, &last))) return FALSE;
+        if (first < target->cpMax && last >= target->cpMin) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL rwp_merge_test_replacement(const RTF_MEMORY *original,
+                   const RTF_MEMORY *expectedRtf, const RTF_MEMORY *replacement,
+                   const CHARRANGE *target, const CHARRANGE *source, UINT strategy,
+                   HWND reference, HWND baseline, const RWP_MERGE_PLAN *p,
+                   const RWP_TABLE_ROW_RANGE *rows, const RWP_MERGE_PLAN *merged,
+                   const RWP_TABLE_ROW_RANGE *mergedRows, const WCHAR **failure, UINT *progress)
+{
+    HWND editor;
+    ITextDocument *undo = NULL;
+    RTF_MEMORY before = {0}, after = {0}, restored = {0};
+    LONG markerCp = -1;
+    BOOL ok = FALSE;
+    rwpMergeDiag.detail[0] = 0;
+    *progress = 1;
+    *failure = L"Create hidden RichEdit";
+    editor = rwp_merge_scratch_editor();
+    if (!editor) return FALSE;
+    *progress = 2;
+    *failure = L"Load unchanged original into hidden RichEdit";
+    if (!rwp_merge_stream_in(editor, original, SF_RTF) ||
+        !rwp_merge_validate_editor(editor, baseline, p, rows, p, rows, FALSE)) goto done;
+    *progress = 3;
+    *failure = L"Seed and verify prior Undo history in hidden RichEdit";
+    if (!rwp_merge_seed_undo(editor, baseline, p, rows, &markerCp) ||
+        !rwp_merge_stream_out(editor, SF_RTF, &before)) goto done;
+    *progress = 4;
+    *failure = L"Begin hidden Undo collection";
+    undo = rwp_merge_begin_scratch_edit(editor);
+    if (!undo) goto done;
+    *progress = 5;
+    *failure = L"Apply candidate RTF selection replacement in hidden RichEdit";
+    if (strategy == 2 ? !rwp_merge_copy_formatted(editor, reference, target, p->length, source, merged->length) :
+        !rwp_merge_replace_selection(editor, target, replacement, strategy == 1)) goto done;
+    rwp_end_table_edit_collection(undo); undo = NULL;
+    *progress = 6;
+    *failure = L"Verify hidden document text, full table geometry, and merge flags";
+    if (!rwp_merge_validate_editor(editor, baseline, p, rows, merged, mergedRows, TRUE)) goto done;
+    *progress = 7;
+    *failure = L"Verify hidden candidate formatting against reference RTF";
+    if (!rwp_merge_stream_out(editor, SF_RTF, &after) ||
+        !rwp_merge_equivalent_rtf(expectedRtf, &after)) goto done;
+    *progress = 8;
+    *failure = L"Undo hidden candidate and verify previous Undo history";
+    if (!SendMessageW(editor, EM_CANUNDO, 0, 0) ||
+        !SendMessageW(editor, EM_UNDO, 0, 0) ||
+        !SendMessageW(editor, EM_CANUNDO, 0, 0) ||
+        !rwp_merge_validate_editor(editor, baseline, p, rows, p, rows, FALSE) ||
+        !rwp_merge_stream_out(editor, SF_RTF, &restored) ||
+        !rwp_merge_same_rtf(&before, &restored)) goto done;
+    *progress = 9;
+    *failure = L"Verify Undo still restores both earlier test edits";
+    if (!rwp_merge_verify_seed_history(editor, baseline, p, rows, markerCp)) goto done;
+    ok = TRUE;
+done:
+    if (undo) rwp_end_table_edit_collection(undo);
+    rwp_merge_free_rtf(&before);
+    rwp_merge_free_rtf(&after);
+    rwp_merge_free_rtf(&restored);
+    DestroyWindow(editor);
+    return ok;
+}
+
+/* Shrink only the hidden marks. When splitting, the user chose to
+ * restore the new empty cells to the merged anchor's font size. Query
+ * that size from the first visible character, or the empty cell caret. */
+static BOOL rwp_merge_continuation_size(const RWP_MERGE_PLAN *p,
+                                  const RWP_TABLE_ROW_RANGE *rows, LONG *halfPoints)
+{
+    UINT r,c;
+    BOOL needed=FALSE;
+    LONG start,end;
+    CHARFORMAT2W fmt;
+    CHARRANGE saved, selection;
+    *halfPoints=0;
+    for (r=p->top;r<=p->bottom;++r)
+        for (c=p->left;c<=p->right;++c)
+            if (rwp_merge_font_cell(p,p->first+r,c)) needed=TRUE;
+    if (!needed) return TRUE;
+    if (p->command==ID_TABLE_MERGE_CELLS)
+    { *halfPoints=2; return TRUE; } /* RTF font sizes use half-points. */
+    if (!rwp_source_cell_bounds(p->raw,p->length,&rows[p->first+p->top],
+                                p->left,&start,&end,NULL)) return FALSE;
+    SendMessageW(hEditorWnd,EM_EXGETSEL,0,(LPARAM)&saved);
+    selection.cpMin=start;
+    selection.cpMax=start<end ? start+1 : start;
+    if (start+1<end && p->raw[start]>=0xD800 && p->raw[start]<=0xDBFF &&
+        p->raw[start+1]>=0xDC00 && p->raw[start+1]<=0xDFFF)
+        selection.cpMax=start+2;
+    SendMessageW(hEditorWnd,EM_EXSETSEL,0,(LPARAM)&selection);
+    ZeroMemory(&fmt,sizeof(fmt));fmt.cbSize=sizeof(fmt);
+    SendMessageW(hEditorWnd,EM_GETCHARFORMAT,SCF_SELECTION,(LPARAM)&fmt);
+    SendMessageW(hEditorWnd,EM_EXSETSEL,0,(LPARAM)&saved);
+    if (!(fmt.dwMask&CFM_SIZE) || fmt.yHeight<10 || fmt.yHeight>327670)
+    {
+        lstrcpyW(rwpMergeDiag.detail,L"Could not determine the merged cell's font size");
+        return FALSE;
+    }
+    *halfPoints=(fmt.yHeight+5)/10;
+    return TRUE;
+}
+
+static BOOL rwp_merge_apply_flags(const RWP_MERGE_PLAN *p,
+                                  const RWP_TABLE_ROW_RANGE *rows, LONG *anchorStart)
+{
+    RTF_MEMORY original = {0}, styledOriginal = {0}, rewritten = {0}, expectedRtf = {0};
+    RTF_MEMORY fragment = {0}, styledFragment = {0}, candidate = {0};
+    HWND reference = NULL, baseline = NULL;
+    RWP_MERGE_PLAN imported = *p, merged = *p;
+    WCHAR *importedRaw = NULL, *mergedRaw = NULL, *liveExpected = NULL;
+    LONG importedLength = 0, mergedLength = 0, liveLength = 0, anchorEnd, halfPoints=0;
+    RWP_TABLE_ROW_RANGE *mergedRows = NULL;
+    CHARRANGE target, source, actual;
+    SIZE_T offset = 0, badRow = 0, mergedCount = 0;
+    UINT badCell = 0, mode, strategy, attempts = 0, progress = 0, bestProgress = 0;
+    UINT bestStrategy = 0;
+    BOOL success = FALSE, tried = FALSE;
+    const WCHAR *failure = L"No eligible candidate";
+    const WCHAR *modeName = L"none", *bestMode = L"none", *bestFailure = L"No eligible candidate";
+    WCHAR bestDetail[384] = {0};
+
+    rwp_merge_diag_stage(L"Export original document for RTF merge");
+    if (!rwp_merge_stream_out(hEditorWnd, SF_RTF, &original)) goto done;
+    rwp_merge_diag_stage(L"Determine hidden continuation font size");
+    if (!rwp_merge_continuation_size(p,rows,&halfPoints)) goto done;
+    rwp_merge_diag_stage(L"Scope continuation cell-mark font formatting");
+    if (!rwp_merge_style_rtf(&original,&styledOriginal,p,0,p->count,
+                              &offset,&badRow,&badCell,halfPoints))
+    {
+        wsprintfW(rwpMergeDiag.detail,L"Byte %lu; row %lu; cell %u",
+                   (unsigned long)offset,(unsigned long)badRow+1,badCell+1);
+        goto done;
+    }
+    rwp_merge_diag_stage(L"Rewrite only target RTF cell-merge controls");
+    if (!rwp_merge_rewrite_rtf(&styledOriginal, &rewritten, p, 0, p->count,
+                              &offset, &badRow, &badCell))
+    {
+        wsprintfW(rwpMergeDiag.detail, L"Byte %lu; row %lu; cell %u",
+                   (unsigned long)offset, (unsigned long)badRow+1, badCell+1);
+        goto done;
+    }
+
+    /* Establish the unchanged hidden baseline before importing the merge.
+     * This distinguishes harmless import normalization from actual damage. */
+    rwp_merge_diag_stage(L"Create hidden baseline RichEdit");
+    baseline = rwp_merge_scratch_editor();
+    if (!baseline) goto done;
+    rwp_merge_diag_stage(L"Load unchanged original into hidden baseline");
+    if (!rwp_merge_stream_in(baseline, &original, SF_RTF)) goto done;
+    rwp_merge_diag_stage(L"Compare live raw story with unchanged hidden baseline");
+    if (!rwp_get_raw_text_for_editor(baseline,&importedRaw,&importedLength)) goto done;
+    if (!rwp_merge_same_story_tail(p->raw,p->length,importedRaw,importedLength,
+                                  rows[p->count-1].end+2))
+    {
+        LONG i;
+        for (i=0;i<min(p->length,importedLength) && p->raw[i]==importedRaw[i];++i) {}
+        wsprintfW(rwpMergeDiag.detail,
+            L"Live length %ld, imported length %ld; first difference CP %ld",
+            p->length, importedLength, i);
+        goto done;
+    }
+    imported.raw = importedRaw;
+    imported.length = importedLength;
+    rwp_merge_diag_stage(L"Verify unchanged hidden baseline row structure");
+    if (!rwp_merge_validate_editor(baseline,baseline,&imported,rows,&imported,rows,FALSE)) goto done;
+
+    rwp_merge_diag_stage(L"Create hidden merged reference RichEdit");
+    reference = rwp_merge_scratch_editor();
+    if (!reference) goto done;
+    rwp_merge_diag_stage(L"Import rewritten merged RTF");
+    if (!rwp_merge_stream_in(reference,&rewritten,SF_RTF)) goto done;
+    rwp_merge_diag_stage(L"Read merged reference raw story and remap row positions");
+    if (!rwp_get_raw_text_for_editor(reference,&mergedRaw,&mergedLength) ||
+        !rwp_parse_table_rows(mergedRaw,mergedLength,&mergedRows,&mergedCount) ||
+        mergedCount!=p->count) goto done;
+    merged.raw=mergedRaw; merged.length=mergedLength; merged.rows=mergedRows;
+    merged.count=mergedCount;
+    rwp_merge_diag_stage(L"Export canonical merged reference RTF");
+    if (!rwp_merge_stream_out(reference,SF_RTF,&expectedRtf)) goto done;
+    rwp_merge_diag_stage(L"Verify reversible RTF contents and formatting");
+    /* The only permitted format difference from the original is the
+     * deliberate scoped cell-mark font change. Reverse merge flags against
+     * that exact, independently constructed RTF, not unstyled input. */
+    if (!rwp_merge_verify_reversible_rtf(&styledOriginal,&expectedRtf,p))
+    {
+        rwp_merge_diag_stage(L"Verify independently styled canonical reference");
+        if (!rwp_merge_verify_styled_reference(&original,&expectedRtf,p,halfPoints)) goto done;
+    }
+    rwp_merge_diag_stage(L"Verify unaffected raw cells and text against proven reference");
+    if (!rwp_merge_same_cell_story(&imported,rows,&merged,mergedRows)) goto done;
+    rwp_merge_diag_stage(L"Verify merged reference flags and remapped geometry");
+    if (!rwp_merge_validate_editor(reference,baseline,&imported,rows,&merged,mergedRows,TRUE)) goto done;
+
+    /* Convert the reference story back to the LIVE story convention:
+     * preserve any trailing implicit CR difference detected in the
+     * unchanged baseline, and preserve the reference's new row CPs. */
+    rwp_merge_diag_stage(L"Prepare exact live merged story");
+    {
+        LONGLONG adjusted=(LONGLONG)merged.length+p->length-imported.length;
+        LONG i, common;
+        if (adjusted<mergedRows[mergedCount-1].end+2 || adjusted>=0x7fffffff)
+            goto done;
+        liveLength=(LONG)adjusted;
+        common=min(liveLength,merged.length);
+        for (i=common;i<merged.length;++i)
+            if (merged.raw[i]!=L'\r') goto done;
+        liveExpected=HeapAlloc(GetProcessHeap(),0,((SIZE_T)liveLength+1)*sizeof(WCHAR));
+        if (!liveExpected) goto done;
+        memcpy(liveExpected,merged.raw,(SIZE_T)common*sizeof(WCHAR));
+        for (i=common;i<liveLength;++i) liveExpected[i]=L'\r';
+        liveExpected[liveLength]=0;
+    }
+
+    /* Try a complete-table selection first to limit the edit scope. If it
+     * cannot round-trip, try a full-document selection, but never a live
+     * document reload. Both forms must pass the same Undo preflight. */
+    for (mode = 0; mode < 5 && !success; ++mode)
+    {
+        BOOL tableOnly = mode < 2;
+        SIZE_T first = tableOnly ? p->first : 0;
+        SIZE_T count = tableOnly ? p->last-p->first+1 : p->count;
+        const RTF_MEMORY *replacement;
+        modeName = mode == 0 ? L"table selection" :
+                   mode == 1 ? L"merged reference table selection" :
+                   mode == 2 ? L"full selection stream" :
+                   mode == 3 ? L"full RTF as selection" : L"canonical RTF as selection";
+        target.cpMin = tableOnly ? rows[p->first].start : 0;
+        target.cpMax = tableOnly ? rows[p->last].end+2 : -1;
+        source.cpMin = tableOnly ? mergedRows[p->first].start : 0;
+        source.cpMax = tableOnly ? mergedRows[p->last].end+2 : -1;
+        if (!rwp_merge_bookmarks_outside(&target))
+        {
+            failure = L"Candidate would replace live bookmark anchors";
+            continue;
+        }
+        if (mode == 0 || mode == 2)
+        {
+            rwp_merge_free_rtf(&fragment);
+            rwp_merge_free_rtf(&styledFragment);
+            rwp_merge_free_rtf(&candidate);
+            SendMessageW(hEditorWnd, EM_EXSETSEL, 0, (LPARAM)&target);
+            SendMessageW(hEditorWnd, EM_EXGETSEL, 0, (LPARAM)&actual);
+            if (actual.cpMin != target.cpMin ||
+                (target.cpMax >= 0 && actual.cpMax != target.cpMax) ||
+                !rwp_merge_stream_out(hEditorWnd, SF_RTF | SFF_SELECTION, &fragment) ||
+                !rwp_merge_style_rtf(&fragment,&styledFragment,p,first,count,
+                                      &offset,&badRow,&badCell,halfPoints) ||
+                !rwp_merge_rewrite_rtf(&styledFragment, &candidate, p, first, count,
+                                      &offset, &badRow, &badCell))
+            {
+                failure = L"Selection export did not contain complete RTF row definitions";
+                replacement = NULL;
+            }
+            else replacement = &candidate;
+        }
+        else if (mode == 1)
+        {
+            /* The imported reference may serialize a range with more
+             * suitable table boundaries than the live pre-merge export. */
+            rwp_merge_free_rtf(&fragment);
+            SendMessageW(reference, EM_EXSETSEL, 0, (LPARAM)&source);
+            SendMessageW(reference, EM_EXGETSEL, 0, (LPARAM)&actual);
+            if (actual.cpMin != source.cpMin || actual.cpMax != source.cpMax ||
+                !rwp_merge_stream_out(reference,SF_RTF|SFF_SELECTION,&fragment))
+            {
+                failure = L"Merged reference table selection export failed";
+                replacement = NULL;
+            }
+            else replacement = &fragment;
+        }
+        else replacement = mode == 3 ? &rewritten : &expectedRtf;
+
+        for (strategy = 0; strategy < 3; ++strategy)
+        {
+            if (strategy < 2 && !replacement) continue;
+            if (strategy == 2 && mode != 0 && mode != 2) continue;
+            ++attempts;
+            if (!rwp_merge_test_replacement(&original, &expectedRtf, replacement,
+                                &target, &source, strategy, reference, baseline, &imported, rows,
+                                &merged, mergedRows, &failure, &progress))
+            {
+                if (progress >= bestProgress)
+                {
+                    bestProgress=progress;
+                    bestMode=modeName;
+                    bestStrategy=strategy;
+                    bestFailure=failure;
+                    lstrcpynW(bestDetail,rwpMergeDiag.detail,384);
+                }
+                continue;
+            }
+            tried = TRUE;
+            rwp_merge_diag_stage(L"Apply verified undoable RTF selection replacement");
+            /* We are already in the live content/merge Undo collection. The
+             * selected replacement method passed the same test in a scratch
+             * control with pre-existing native Undo history. */
+            if (strategy == 2 ?
+                !rwp_merge_copy_formatted(hEditorWnd, reference, &target, p->length, &source, merged.length) :
+                !rwp_merge_replace_selection(hEditorWnd, &target, replacement, strategy == 1))
+                goto done;
+            rwp_merge_diag_stage(L"Verify document after undoable RTF replacement");
+            if (!rwp_merge_raw_matches(liveExpected, liveLength))
+            { rwp_merge_diag_raw(p,liveExpected,liveLength); goto done; }
+            if (!rwp_merge_check_flags(p, mergedRows, TRUE, TRUE)) goto done;
+            /* Re-import the actual live stream into a disposable control
+             * and compare its canonical full RTF with the validated result.
+             * This catches material formatting differences between the live
+             * control and the successful scratch trial. */
+            {
+                HWND check = rwp_merge_scratch_editor();
+                RTF_MEMORY live = {0}, canonical = {0};
+                BOOL identical = check && rwp_merge_stream_out(hEditorWnd, SF_RTF, &live) &&
+                    rwp_merge_stream_in(check, &live, SF_RTF) &&
+                    rwp_merge_validate_editor(check, baseline, &imported, rows, &merged, mergedRows, TRUE) &&
+                    rwp_merge_stream_out(check, SF_RTF, &canonical) &&
+                    rwp_merge_equivalent_rtf(&expectedRtf, &canonical);
+                if (check) DestroyWindow(check);
+                rwp_merge_free_rtf(&live);
+                rwp_merge_free_rtf(&canonical);
+                if (!identical)
+                {
+                    rwpMergeDiag.stage = L"Verify canonical RTF after live replacement";
+                    goto done;
+                }
+            }
+            rwp_merge_diag_stage(L"Resolve merged anchor using remapped row coordinates");
+            if (!rwp_source_cell_bounds(liveExpected,liveLength,&mergedRows[p->first+p->top],
+                                        p->left,anchorStart,&anchorEnd,NULL)) goto done;
+            success = TRUE;
+            break;
+        }
+    }
+    if (!success && !tried)
+    {
+        rwp_merge_diag_stage(L"No undoable RTF replacement passed preflight");
+        _snwprintf(rwpMergeDiag.detail,383,
+            L"Candidates: %u; best: %s, method %u\nFarthest failure: %s\n%s",
+            attempts, bestProgress ? bestMode : modeName, bestStrategy,
+            bestProgress ? bestFailure : failure, bestDetail);
+        rwpMergeDiag.detail[383] = 0;
+    }
+done:
+    if (reference) DestroyWindow(reference);
+    if (baseline) DestroyWindow(baseline);
+    if (importedRaw) HeapFree(GetProcessHeap(),0,importedRaw);
+    if (mergedRaw) HeapFree(GetProcessHeap(),0,mergedRaw);
+    if (mergedRows) HeapFree(GetProcessHeap(),0,mergedRows);
+    if (liveExpected) HeapFree(GetProcessHeap(),0,liveExpected);
+    rwp_merge_free_rtf(&original);
+    rwp_merge_free_rtf(&styledOriginal);
+    rwp_merge_free_rtf(&rewritten);
+    rwp_merge_free_rtf(&expectedRtf);
+    rwp_merge_free_rtf(&fragment);
+    rwp_merge_free_rtf(&styledFragment);
+    rwp_merge_free_rtf(&candidate);
+    return success;
+}
+
+static BOOL rwp_execute_merge_command(UINT command, LONG clicked)
+{
+    RWP_MERGE_PLAN plan;
+    RWP_COPY_CELL_RANGE *ranges = NULL;
+    RWP_TABLE_ROW_RANGE *updated = NULL;
+    SIZE_T count = 0, updatedCount = 0, keep = 0, i, nativeBackupSize = 0;
+    ULONGLONG nativeFingerprint = 0;
+    LONG expectedLength = 0, anchorStart = 0;
+    WCHAR *expected = NULL;
+    RTF_MEMORY backup = {0}, moved = {0};
+    RTF_INPUT_MEMORY input;
+    RWP_LINKOUTPUT bookmarkBackup = {0};
+    EDITSTREAM stream;
+    ITextDocument *undo = NULL;
+    CHARRANGE original, edit;
+    POINT scroll;
+    BOOL haveScroll, modifiedBefore, formattingBefore, mutated = FALSE;
+    BOOL success = FALSE, rolledBack = TRUE, redraw = FALSE, movePictureOrder = FALSE;
+    const BOOL italian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ITALIAN;
+    CHARRANGE diagnosticSelection = {0, 0};
+    ZeroMemory(&rwpMergeDiag, sizeof(rwpMergeDiag));
+    rwpMergeDiag.clicked = clicked;
+    if (hEditorWnd) SendMessageW(hEditorWnd, EM_EXGETSEL, 0, (LPARAM)&diagnosticSelection);
+    rwpMergeDiag.selMin = diagnosticSelection.cpMin;
+    rwpMergeDiag.selMax = diagnosticSelection.cpMax;
+    rwpMergeDiag.rollback = L"No document mutation attempted";
+    rwp_merge_diag_stage(L"Check editor availability/read-only state");
+    if (rwpTableMergeBusy || !hEditorWnd ||
+        (SendMessageW(hEditorWnd, EM_GETOPTIONS, 0, 0) & ECO_READONLY)) return FALSE;
+    if (!rwp_build_merge_plan(clicked, &plan, &rwpMergeDiag.stage)) return FALSE;
+    rwpMergeDiag.planReady = TRUE;
+    rwpMergeDiag.top = plan.top; rwpMergeDiag.bottom = plan.bottom;
+    rwpMergeDiag.left = plan.left; rwpMergeDiag.right = plan.right;
+    rwp_merge_diag_stage(L"Verify chosen command matches selection");
+    if (plan.command != command) goto done;
+    SendMessageW(hEditorWnd, EM_EXGETSEL, 0, (LPARAM)&original);
+    haveScroll = !!SendMessageW(hEditorWnd, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
+    modifiedBefore = !!SendMessageW(hEditorWnd, EM_GETMODIFY, 0, 0);
+    formattingBefore = rwpRichFormattingChanged;
+    rwpTableMergeBusy = TRUE;
+    rwp_merge_diag_stage(L"Resolve cell content ranges");
+    count = (SIZE_T)(plan.bottom-plan.top+1)*(plan.right-plan.left+1);
+    ranges = HeapAlloc(GetProcessHeap(), 0, count*sizeof(*ranges));
+    if (!ranges) goto finish;
+    if (!rwp_merge_content_ranges(&plan,ranges)) goto finish;
+    anchorStart = ranges[0].start;
+    if (command == ID_TABLE_MERGE_CELLS)
+    {
+        for (i = 0; i < count; ++i)
+            if (ranges[i].end > ranges[i].start) { keep = i; break; }
+        rwp_merge_diag_stage(L"Prepare expected document after merge");
+        expected = rwp_merge_expected_text(&plan, ranges, count, keep, &expectedLength);
+        if (!expected) goto finish;
+        if (keep)
+        {
+            rwp_merge_diag_stage(L"Export content of retained cell");
+            /* Stream only the retained cell, including inline pictures and
+             * rich text. Remove any table wrapper before reinsertion. */
+            if (!rwp_stream_rtf_cell(hEditorWnd, ranges[keep].start, ranges[keep].end, &moved))
+            {
+                BYTE *flat = NULL;
+                SIZE_T flatLength = 0;
+                if (moved.failed || !moved.data || !moved.used ||
+                    !rwp_rtf_has_table_markup(moved.data, moved.used) ||
+                    !rwp_flatten_table_rtf(moved.data, moved.used, &flat, &flatLength)) goto finish;
+                HeapFree(GetProcessHeap(), 0, moved.data);
+                moved.data = flat; moved.used = moved.capacity = flatLength;
+            }
+            /* Original-picture caching is ordinal. If an image is moved
+             * across unrelated pictures, never let a stale cache replace it
+             * (or another image) on save. The live images remain intact. */
+            if (rwpOriginalImageCount)
+            {
+                LONG pos;
+                SIZE_T before = 0, inside = 0, total = 0;
+                for (pos = 0; pos < plan.length; ++pos)
+                    if (plan.raw[pos] == 0xFFFC)
+                    {
+                        ++total;
+                        if (pos < ranges[keep].start) ++before;
+                        else if (pos < ranges[keep].end) ++inside;
+                        if (pos >= anchorStart && pos < ranges[keep].start)
+                            movePictureOrder = TRUE;
+                    }
+                movePictureOrder = movePictureOrder && inside != 0;
+                /* Reuse the same lossless picture writer as normal saving
+                 * when the complete raw object count and fragment picture
+                 * count prove the cached slice is applicable. Otherwise
+                 * keep Rich Edit's actual current image stream unchanged. */
+                if (inside && total == rwpOriginalImageCount &&
+                    rwp_count_inline_pictures_in_rtf(moved.data, moved.used) == inside &&
+                    !rwp_patch_rtf_with_picture_slice(&moved,
+                          rwpOriginalImages+before, inside)) goto finish;
+            }
+        }
+    }
+    /* Rollback snapshot: existing pictures and bookmarks are kept in the
+     * same form as the normal save path. No document edits without it. */
+    rwp_merge_diag_stage(L"Create rollback RTF snapshot");
+    ZeroMemory(&stream, sizeof(stream));
+    stream.dwCookie = (DWORD_PTR)&backup;
+    stream.pfnCallback = stream_out_memory;
+    SendMessageW(hEditorWnd, EM_STREAMOUT, SF_RTF, (LPARAM)&stream);
+    if (stream.dwError || backup.failed || !backup.data || !backup.used) goto finish;
+    nativeBackupSize = backup.used;
+    nativeFingerprint = rwp_merge_rtf_fingerprint(&backup);
+    rwp_merge_diag_stage(L"Preserve original images in rollback snapshot");
+    if (!rwp_patch_rtf_with_original_images(&backup)) goto finish;
+    rwp_merge_diag_stage(L"Preserve bookmarks in rollback snapshot");
+    if (rwpBookmarkCount &&
+        !rwp_bookmarks_patch_saved_rtf(backup.data, backup.used, &bookmarkBackup, FALSE)) goto finish;
+    rwp_merge_diag_stage(L"Begin native TOM Undo collection");
+    SendMessageW(hEditorWnd, EM_STOPGROUPTYPING, 0, 0);
+    undo = rwp_begin_table_edit_collection(2);
+    if (!undo) goto finish;
+    SendMessageW(hEditorWnd, WM_SETREDRAW, FALSE, 0); redraw = TRUE;
+    if (command == ID_TABLE_MERGE_CELLS)
+    {
+        rwp_merge_diag_stage(L"Clear discarded cell contents");
+        /* Right-to-left / bottom-to-top deletion leaves all earlier cell
+         * ranges valid. The structural paragraph and cell mark stay put. */
+        for (i = count; i > 1; )
+        {
+            --i;
+            if (ranges[i].end <= ranges[i].start) continue;
+            edit.cpMin = ranges[i].start; edit.cpMax = ranges[i].end;
+            SendMessageW(hEditorWnd, EM_EXSETSEL, 0, (LPARAM)&edit);
+            mutated = TRUE;
+            SendMessageW(hEditorWnd, EM_REPLACESEL, TRUE, (LPARAM)L"");
+        }
+        if (keep)
+        {
+            rwp_merge_diag_stage(L"Insert retained cell contents");
+            edit.cpMin = ranges[0].start; edit.cpMax = ranges[0].end;
+            SendMessageW(hEditorWnd, EM_EXSETSEL, 0, (LPARAM)&edit);
+            input.data = moved.data; input.size = moved.used; input.pos = 0;
+            ZeroMemory(&stream, sizeof(stream));
+            stream.dwCookie = (DWORD_PTR)&input; stream.pfnCallback = stream_in_memory;
+            mutated = TRUE;
+            SendMessageW(hEditorWnd, EM_STREAMIN, SF_RTF | SFF_SELECTION, (LPARAM)&stream);
+            if (stream.dwError || !input.pos) goto finish;
+        }
+        rwp_merge_diag_stage(L"Verify cell contents before native merge");
+        if (!rwp_merge_raw_matches(expected, expectedLength))
+        { rwp_merge_diag_raw(&plan, expected, expectedLength); goto finish; }
+    }
+    rwp_merge_diag_stage(L"Verify original row and cell structure");
+    if (!rwp_merge_same_structure(&plan, &updated, &updatedCount))
+    { rwp_merge_diag_raw(&plan, expected ? expected : plan.raw,
+                        expected ? expectedLength : plan.length); goto finish; }
+    rwp_merge_diag_stage(L"Verify original native cell parameters");
+    if (!rwp_merge_check_flags(&plan, updated, FALSE, TRUE)) goto finish;
+    /* Flag edits use the post-content-change raw positions. Keep the
+     * original plan snapshot for rollback and verification. */
+    {
+        RWP_MERGE_PLAN current = plan;
+        if (expected) { current.raw = expected; current.length = expectedLength; }
+        mutated = TRUE;
+        if (!rwp_merge_apply_flags(&current, updated, &anchorStart)) goto finish;
+    }
+    success = TRUE;
+finish:
+    if (undo) { rwp_end_table_edit_collection(undo); undo = NULL; }
+    if (success && !SendMessageW(hEditorWnd, EM_CANUNDO, 0, 0))
+    {
+        rwp_merge_diag_stage(L"Live RichEdit failed to retain an Undo action");
+        success = FALSE;
+    }
+    if (!success && mutated)
+    {
+        RWP_TABLE_ROW_RANGE *restored = NULL;
+        rwpMergeDiag.rollback = L"No change detected after failed native edit";
+        SIZE_T restoredCount = 0;
+        /* Prefer one native Undo, preserving the existing undo history. */
+        if (!rwp_merge_raw_matches(plan.raw, plan.length) ||
+            !rwp_merge_same_structure(&plan, &restored, &restoredCount) ||
+            !rwp_merge_check_flags(&plan, restored, FALSE, FALSE) ||
+            !rwp_merge_native_rtf_matches(nativeFingerprint, nativeBackupSize))
+        {
+            if (restored) { HeapFree(GetProcessHeap(), 0, restored); restored = NULL; }
+            SendMessageW(hEditorWnd, EM_UNDO, 0, 0);
+            rwpMergeDiag.rollback = L"Native Undo restored original document";
+            rolledBack = rwp_merge_raw_matches(plan.raw, plan.length) &&
+                rwp_merge_same_structure(&plan, &restored, &restoredCount) &&
+                rwp_merge_check_flags(&plan, restored, FALSE, FALSE) &&
+                rwp_merge_native_rtf_matches(nativeFingerprint, nativeBackupSize);
+        }
+        if (restored) HeapFree(GetProcessHeap(), 0, restored);
+        if (!rolledBack &&
+            MessageBoxW(hMainWnd,
+                italian ? L"Annulla non ha ripristinato il documento. Ripristinare la copia originale? Il ripristino cancella la cronologia Annulla."
+                        : L"Undo could not restore the original document. Restore the original snapshot? This emergency recovery clears the Undo history.",
+                wszAppTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+        {
+            RTF_MEMORY restore = backup;
+            rwpMergeDiag.rollback = L"Original RTF snapshot reloaded with your confirmation";
+            if (bookmarkBackup.data)
+            { restore.data = (BYTE *)bookmarkBackup.data; restore.used = bookmarkBackup.used; }
+            restored = NULL; restoredCount = 0;
+            rolledBack = rwp_recovery_reload_rtf(&restore) &&
+                         rwp_merge_raw_matches(plan.raw, plan.length) &&
+                         rwp_merge_same_structure(&plan, &restored, &restoredCount) &&
+                         rwp_merge_check_flags(&plan, restored, FALSE, FALSE);
+            if (restored) HeapFree(GetProcessHeap(), 0, restored);
+            if (documentBackgroundColorKnown)
+                SendMessageW(hEditorWnd, EM_SETBKGNDCOLOR, 0, documentBackgroundColor);
+        }
+        if (!rolledBack) rwpMergeDiag.rollback = L"ROLLBACK FAILED - do not save";
+        if (rolledBack)
+        {
+            SendMessageW(hEditorWnd, EM_SETMODIFY, modifiedBefore, 0);
+            rwpRichFormattingChanged = formattingBefore;
+        }
+    }
+    if (success)
+    {
+        edit.cpMin = edit.cpMax = anchorStart;
+        SendMessageW(hEditorWnd, EM_EXSETSEL, 0, (LPARAM)&edit);
+        if (movePictureOrder) rwp_original_images_clear();
+        reset_background_history();
+    }
+    else SendMessageW(hEditorWnd, EM_EXSETSEL, 0, (LPARAM)&original);
+    if (haveScroll) SendMessageW(hEditorWnd, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+    if (redraw) SendMessageW(hEditorWnd, WM_SETREDRAW, TRUE, 0);
+    rwpTableMergeBusy = FALSE;
+    rwpTableMergeDirty = TRUE;
+    if (success) rwp_table_edit_succeeded();
+    if (redraw) rwp_refresh_table_layout();
+    if (!rolledBack)
+        MessageBoxW(hMainWnd, italian ? L"Impossibile ripristinare il documento. Non salvare il file."
+                      : L"The document could not be restored. Do not save this file.",
+                    wszAppTitle, MB_OK | MB_ICONERROR);
+done:
+    if (ranges) HeapFree(GetProcessHeap(), 0, ranges);
+    if (updated) HeapFree(GetProcessHeap(), 0, updated);
+    if (expected) HeapFree(GetProcessHeap(), 0, expected);
+    if (backup.data) HeapFree(GetProcessHeap(), 0, backup.data);
+    if (moved.data) HeapFree(GetProcessHeap(), 0, moved.data);
+    if (bookmarkBackup.data) HeapFree(GetProcessHeap(), 0, bookmarkBackup.data);
+    rwp_free_merge_plan(&plan);
+    return success;
 }
 
 /* Independently update a single cell edge. A specific edge overrides the
@@ -29426,6 +31566,7 @@ static LRESULT rwp_show_editor_context_menu(HWND editor, LPARAM lParam)
      * Rich Edit OLE popup has matching entries. */
     if (inTable)
     {
+        if (clickedTable) rwp_append_table_merge_menu(popup, editor, contextCp);
         AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
         AppendMenuW(popup, MF_STRING, ID_TABLE_COPY_COLUMN,
                     italian ? L"Copia colonna" : L"Copy column");
@@ -30335,6 +32476,7 @@ static LRESULT OnCommand( HWND hWnd, WPARAM wParam, LPARAM lParam)
             rwp_bookmark_indicators_refresh(hwndEditor);
         if (HIWORD(wParam) == EN_CHANGE)
         {
+            rwpTableMergeDirty = TRUE;
             rwp_bookmark_indicators_refresh(hwndEditor);
             ++rwpFindDocumentRevision;
             rwpMultiRowAlignmentKnown = FALSE;
@@ -30541,6 +32683,44 @@ static LRESULT OnCommand( HWND hWnd, WPARAM wParam, LPARAM lParam)
 
     case ID_INSERT_TABLE:
         dialog_insert_table();
+        break;
+
+    case ID_TABLE_MERGE_CELLS:
+    case ID_TABLE_SPLIT_CELL:
+        {
+            const BOOL italian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ITALIAN;
+            /* Toolbar clicks target the live selection. A native OLE or
+             * fallback popup records the actual right-clicked cell. */
+            LONG clicked = (lParam && GetDlgCtrlID((HWND)lParam) == IDC_TOOLBAR)
+                         ? -1 : rwpTableContextCp;
+            UINT command = LOWORD(wParam);
+            rwpTableContextCp = -1;
+            if (!rwp_execute_merge_command(command, clicked))
+            {
+                WCHAR report[1024], target[128];
+                lstrcpyW(target, L"Target: not resolved");
+                if (rwpMergeDiag.planReady)
+                    wsprintfW(target, L"Target rows %u-%u, columns %u-%u",
+                        rwpMergeDiag.top+1, rwpMergeDiag.bottom+1,
+                        rwpMergeDiag.left+1, rwpMergeDiag.right+1);
+                _snwprintf(report, sizeof(report)/sizeof(report[0])-1,
+                    L"Could not complete the operation on the selected cells.\n\n"
+                    L"Diagnostic stage: %s\nSelection: %ld-%ld; popup CP: %ld\n%s\n%s\n\n%s",
+                    rwpMergeDiag.stage ? rwpMergeDiag.stage : L"Unknown",
+                    rwpMergeDiag.selMin, rwpMergeDiag.selMax, rwpMergeDiag.clicked,
+                    target, rwpMergeDiag.detail,
+                    rwpMergeDiag.rollback ? rwpMergeDiag.rollback : L"Rollback status unknown");
+                report[sizeof(report)/sizeof(report[0])-1] = 0;
+                MessageBoxW(hMainWnd, report,
+                    command == ID_TABLE_MERGE_CELLS ?
+                      (italian ? L"Unisci celle - diagnostica" : L"Merge cells - diagnostics") :
+                      (italian ? L"Dividi cella - diagnostica" : L"Split cell - diagnostics"),
+                    MB_OK | MB_ICONWARNING);
+            }
+            rwpTableMergeDirty = TRUE;
+            SendMessageW(hWnd, WM_USER, 0, 0);
+            SetFocus(hwndEditor);
+        }
         break;
 
     case ID_TABLE_ADD_ROW:

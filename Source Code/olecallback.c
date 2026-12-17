@@ -395,6 +395,8 @@ static HRESULT STDMETHODCALLTYPE RichEditOleCallback_GetContextMenu(
             ((SendMessageW(rwpCallbackEditor, EM_GETOPTIONS, 0, 0) &
               ECO_READONLY) ? MF_GRAYED : 0);
 
+        rwp_append_table_merge_menu(*lphmenu, rwpCallbackEditor, clickedCp);
+
         /* Copying is valid even when the document is read-only. */
         AppendMenuW(*lphmenu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(*lphmenu, MF_STRING, ID_TABLE_COPY_COLUMN,
